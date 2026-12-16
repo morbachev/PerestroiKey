@@ -422,11 +422,13 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         default:
             self.cancelTypingCorrection()
         }
+        var nextCallback = clientActionCallback
         // return only false
         switch clientAction {
         case .showCandidateWindow:
             self.segmentsManager.requestSetCandidateWindowState(visible: true)
         case .hideCandidateWindow:
+            self.segmentsManager.cancelSentenceConversion()
             self.segmentsManager.clearTypingCorrection()
             self.segmentsManager.requestResettingSelection()
             self.segmentsManager.requestSetCandidateWindowState(visible: false)
@@ -437,13 +439,18 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             let inputStyle: InputStyle = self.inputLanguage == .english ? .direct : self.inputStyle
             self.segmentsManager.insertAtCursorPosition(string, inputStyle: inputStyle, skipUpdate: self.temporaryEnglishMode)
         case .appendPieceToMarkedText(let pieces):
-            // 英語モードの場合は.directでローマ字変換せずそのまま入力
-            let inputStyle: InputStyle = self.inputLanguage == .english ? .direct : self.inputStyle
-            self.segmentsManager.insertAtCursorPosition(pieces: pieces, inputStyle: inputStyle, skipUpdate: self.temporaryEnglishMode)
+            if self.appendContinuingInput(pieces, client: client) {
+                nextCallback = .transition(.composing)
+            }
         case .insertWithoutMarkedText(let string):
             client.insertText(string, replacementRange: NSRange(location: NSNotFound, length: 0))
         case .editSegment(let count):
+            if self.inputState != .selecting {
+                self.segmentsManager.beginCandidateSelection(inputStyle: self.inputStyle)
+            }
             self.segmentsManager.editSegment(count: count)
+        case .moveSentenceFocus(let count):
+            self.segmentsManager.moveSentenceFocus(by: count)
         case .commitMarkedText:
             let text = self.segmentsManager.commitMarkedText(inputState: self.inputState)
             client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -454,11 +461,9 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             let inputStyle: InputStyle = self.inputLanguage == .english ? .direct : self.inputStyle
             self.segmentsManager.insertAtCursorPosition(string, inputStyle: inputStyle)
         case .commitMarkedTextAndAppendPieceToMarkedText(let pieces):
-            let text = self.segmentsManager.commitMarkedText(inputState: self.inputState)
-            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
-            // 英語モードの場合は.directでローマ字変換せずそのまま入力
-            let inputStyle: InputStyle = self.inputLanguage == .english ? .direct : self.inputStyle
-            self.segmentsManager.insertAtCursorPosition(pieces: pieces, inputStyle: inputStyle)
+            if self.appendContinuingInput(pieces, client: client, forceCommit: true) {
+                nextCallback = .transition(.composing)
+            }
         case .submitSelectedCandidate:
             if self.segmentsManager.selectedCandidate == nil, !self.segmentsManager.isEmpty {
                 // 候補が得られない入力でもEnterで未確定文字を確定できるようにする。
@@ -497,11 +502,11 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
                 $0.toKatakana().applyingTransform(.fullwidthToHalfwidth, reverse: false)!
             })
         case .submitFullWidthRomanCandidate:
-            self.submitCandidate(self.segmentsManager.getModifiedRomanCandidate {
+            self.submitCandidate(self.segmentsManager.getModifiedRomanCandidate(inputState: self.inputState) {
                 $0.applyingTransform(.fullwidthToHalfwidth, reverse: true)!
             })
         case .submitHalfWidthRomanCandidate:
-            self.submitCandidate(self.segmentsManager.getModifiedRomanCandidate {
+            self.submitCandidate(self.segmentsManager.getModifiedRomanCandidate(inputState: self.inputState) {
                 $0.applyingTransform(.fullwidthToHalfwidth, reverse: false)!
             })
         case .enableDebugWindow:
@@ -575,7 +580,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             return false
         }
 
-        switch clientActionCallback {
+        switch nextCallback {
         case .fallthrough:
             break
         case .transition(let inputState):
@@ -601,6 +606,29 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         self.refreshPredictionWindow()
         self.scheduleTypingCorrection(after: clientAction, client: client)
         return true
+    }
+
+    /// trueの場合は句読点が未確定入力として準備済み。二重に挿入しない。
+    @MainActor
+    private func appendContinuingInput(_ pieces: [InputPiece], client: IMKTextInput, forceCommit: Bool = false) -> Bool {
+        let style: InputStyle = self.inputLanguage == .english ? .direct : self.inputStyle
+        if self.inputLanguage == .japanese, !self.temporaryEnglishMode,
+           let committed = self.segmentsManager.commitBeforeContinuingInput(
+                inputState: self.inputState, pieces: pieces, inputStyle: style,
+                commit: { text in
+                    client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+                }
+           ) {
+            if committed.consumedInput {
+                self.hidePredictionWindow()
+                return true
+            }
+        } else if forceCommit {
+            let text = self.segmentsManager.commitMarkedText(inputState: self.inputState)
+            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+        self.segmentsManager.insertAtCursorPosition(pieces: pieces, inputStyle: style, skipUpdate: self.temporaryEnglishMode)
+        return false
     }
 
     @MainActor func switchInputLanguage(_ language: InputLanguage, client: IMKTextInput, temporary: Bool = false) {
@@ -890,6 +918,10 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         if let client = self.client() {
             // インサートを行う前にコンテキストを取得する
             let cleanLeftSideContext = self.segmentsManager.getCleanLeftSideContext(maxCount: 30)
+            if let text = self.segmentsManager.commitSentenceSelection(replacing: candidate) {
+                client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+                return
+            }
             client.insertText(candidate.text, replacementRange: NSRange(location: NSNotFound, length: 0))
             // アプリケーションサポートのディレクトリを準備しておく
             self.segmentsManager.prefixCandidateCommited(candidate, leftSideContext: cleanLeftSideContext ?? "")

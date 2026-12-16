@@ -53,9 +53,12 @@ private func makePredictionSegmentsManager() -> SegmentsManager {
     #expect(manager.convertTarget == "ひだり")
     #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() == "←")
 
+    let committed = try #require(manager.commitBeforeContinuingInput(inputState: .composing, pieces: [.character("n")], inputStyle: .roman2kana, commit: { _ in #expect(manager.isEmpty) }))
+    #expect(committed.text == "←")
+    #expect(!committed.consumedInput)
+    #expect(manager.isEmpty)
     manager.insertAtCursorPosition("nimagaru", inputStyle: .roman2kana)
-    #expect(manager.convertTarget == "ひだりにまがる")
-    #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() != "←")
+    #expect(manager.convertTarget == "にまがる")
 }
 
 @MainActor

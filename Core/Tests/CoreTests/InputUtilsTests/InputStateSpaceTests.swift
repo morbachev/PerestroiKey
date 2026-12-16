@@ -65,6 +65,15 @@ struct InputStateSpaceTests {
             Issue.record("Second Space must advance: \(next), \(nextCallback)")
             return
         }
+        let enterEvent = KeyEventCore(modifierFlags: [], characters: "\r", charactersIgnoringModifiers: "\r", keyCode: 36)
+        let (enter, enterCallback) = InputState.selecting.event(
+            eventCore: enterEvent, userAction: .enter, inputLanguage: .japanese,
+            liveConversionEnabled: liveConversion, enableDebugWindow: false, enableSuggestion: false
+        )
+        guard case .commitMarkedText = enter, case .transition(.none) = enterCallback else {
+            Issue.record("Enter must commit the entire marked sentence: \(enter), \(enterCallback)")
+            return
+        }
         let escapeEvent = KeyEventCore(modifierFlags: [], characters: nil, charactersIgnoringModifiers: nil, keyCode: 53)
         let (escape, escapeCallback) = InputState.selecting.event(
             eventCore: escapeEvent, userAction: .escape, inputLanguage: .japanese,
@@ -72,6 +81,27 @@ struct InputStateSpaceTests {
         )
         guard case .hideCandidateWindow = escape, case .transition(.composing) = escapeCallback else {
             Issue.record("Escape must return to composition: \(escape), \(escapeCallback)")
+            return
+        }
+    }
+
+    @Test(arguments: [true, false]) func arrowsMoveBetweenUncommittedClauses(liveConversion: Bool) {
+        let arrowEvent = KeyEventCore(modifierFlags: [], characters: nil, charactersIgnoringModifiers: nil, keyCode: 124)
+        let (right, rightCallback) = InputState.selecting.event(
+            eventCore: arrowEvent, userAction: .navigation(.right), inputLanguage: .japanese,
+            liveConversionEnabled: liveConversion, enableDebugWindow: false, enableSuggestion: false
+        )
+        guard case .moveSentenceFocus(1) = right, case .fallthrough = rightCallback else {
+            Issue.record("Right must move without committing: \(right), \(rightCallback)")
+            return
+        }
+        let leftEvent = KeyEventCore(modifierFlags: [], characters: nil, charactersIgnoringModifiers: nil, keyCode: 123)
+        let (left, leftCallback) = InputState.selecting.event(
+            eventCore: leftEvent, userAction: .navigation(.left), inputLanguage: .japanese,
+            liveConversionEnabled: liveConversion, enableDebugWindow: false, enableSuggestion: false
+        )
+        guard case .moveSentenceFocus(-1) = left, case .fallthrough = leftCallback else {
+            Issue.record("Left must move without committing: \(left), \(leftCallback)")
             return
         }
     }

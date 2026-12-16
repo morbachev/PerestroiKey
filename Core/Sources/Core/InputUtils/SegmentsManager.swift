@@ -28,6 +28,8 @@ public final class SegmentsManager {
 
         var useZenzai: Bool = true
         var resourcesDirectoryURL: URL?
+        // nilの場合は既存の入力訂正設定を参照する。テストでは設定を分離できる。
+        var residualRomanCorrectionEnabled: Bool?
     }
 
     public weak var delegate: (any SegmentManagerDelegate)?
@@ -64,9 +66,24 @@ public final class SegmentsManager {
         Config.ZenzaiPersonalizationLevel().value
     }
     private var rawCandidates: ConversionResult?
-    // Tabで受理した表示文字列。読みは追加入力のために保持する。
-    private var acceptedPredictionText: String?
+    // Tabで受理した表記または確定直後の句読点。次の入力まで未確定として保持する。
+    private var heldCompositionText: String?
 
+    // 変換中も全文を未確定のまま保持する。文節移動でクライアントに確定しない。
+    private struct SentenceClause {
+        var length: Int
+        var selected: Candidate
+        var choices: [Candidate]
+        var loaded: Bool
+    }
+
+    private struct SentenceConversion {
+        var clauses: [SentenceClause]
+        var focus = 0
+        var residualCorrection: Candidate?
+    }
+
+    private var sentenceConversion: SentenceConversion?
     private var selectionIndex: Int?
     private var didExperienceSegmentEdition = false
     private var lastOperation: Operation = .other
@@ -279,7 +296,8 @@ public final class SegmentsManager {
     @MainActor
     /// この入力を打ち切る
     public func stopComposition() {
-        self.acceptedPredictionText = nil
+        self.cancelSentenceConversion()
+        self.heldCompositionText = nil
         self.clearTypingCorrection()
         self.composingText.stopComposition()
         self.withConverter { $0.stopComposition() }
@@ -297,7 +315,8 @@ public final class SegmentsManager {
     @MainActor
     /// 日本語入力自体をやめる
     public func stopJapaneseInput() {
-        self.acceptedPredictionText = nil
+        self.cancelSentenceConversion()
+        self.heldCompositionText = nil
         self.clearTypingCorrection()
         self.rawCandidates = nil
         self.didExperienceSegmentEdition = false
@@ -314,7 +333,7 @@ public final class SegmentsManager {
     /// 変換キーを押したタイミングで入力の区切りを示す
     @MainActor
     public func insertCompositionSeparator(inputStyle: InputStyle, skipUpdate: Bool = false) {
-        self.acceptedPredictionText = nil
+        self.heldCompositionText = nil
         guard self.composingText.input.last?.piece != .compositionSeparator else {
             // すでに末尾がcompositionSeparatorの場合は何もしない
             return
@@ -332,7 +351,8 @@ public final class SegmentsManager {
 
     @MainActor
     public func insertAtCursorPosition(_ string: String, inputStyle: InputStyle, skipUpdate: Bool = false) {
-        self.acceptedPredictionText = nil
+        self.cancelSentenceConversion()
+        self.heldCompositionText = nil
         self.clearTypingCorrection()
         self.lastInputStyle = inputStyle
         self.composingText.insertAtCursorPosition(string, inputStyle: inputStyle)
@@ -347,7 +367,8 @@ public final class SegmentsManager {
 
     @MainActor
     public func insertAtCursorPosition(pieces: [InputPiece], inputStyle: InputStyle, skipUpdate: Bool = false) {
-        self.acceptedPredictionText = nil
+        self.cancelSentenceConversion()
+        self.heldCompositionText = nil
         self.clearTypingCorrection()
         self.lastInputStyle = inputStyle
         self.composingText.insertAtCursorPosition(pieces.map { .init(piece: $0, inputStyle: inputStyle) })
@@ -362,7 +383,11 @@ public final class SegmentsManager {
 
     @MainActor
     public func editSegment(count: Int) {
-        self.acceptedPredictionText = nil
+        if self.sentenceConversion != nil {
+            self.resizeSentenceClause(by: count)
+            return
+        }
+        self.heldCompositionText = nil
         // 現在選ばれているprefix candidateが存在する場合、まずそれに合わせてカーソルを移動する
         if let selectionIndex, let candidates, candidates.indices.contains(selectionIndex) {
             var afterComposingText = self.composingText
@@ -395,7 +420,8 @@ public final class SegmentsManager {
 
     @MainActor
     public func deleteBackwardFromCursorPosition(count: Int = 1, skipUpdate: Bool = false) {
-        self.acceptedPredictionText = nil
+        self.cancelSentenceConversion()
+        self.heldCompositionText = nil
         self.clearTypingCorrection()
         var previousComposingText = self.composingText.prefixToCursorPosition()
         if !self.composingText.isAtEndIndex {
@@ -484,11 +510,20 @@ public final class SegmentsManager {
     }
 
     private var rawCandidatesList: [Candidate]? {
-        guard let ordinary = self.ordinaryCandidatesList else {
+        let ordinary: [Candidate]? = if let sentence = self.sentenceConversion {
+            if sentence.focus == 0, let correction = sentence.residualCorrection {
+                Self.mergeTypingCorrectionCandidates(ordinary: sentence.clauses[0].choices, corrected: [correction], insertionIndex: 1)
+            } else {
+                sentence.clauses[sentence.focus].choices
+            }
+        } else {
+            self.ordinaryCandidatesList
+        }
+        guard let ordinary else {
             return nil
         }
         guard self.typingCorrectionTarget == self.convertTarget, Config.DebugTypoCorrection().value,
-              !self.didExperienceSegmentEdition else {
+              !self.didExperienceSegmentEdition, (self.sentenceConversion?.focus ?? 0) == 0 else {
             return ordinary
         }
         let corrected = self.typingCorrectionCandidates.map { candidate in
@@ -569,7 +604,8 @@ public final class SegmentsManager {
     @MainActor private func updateRawCandidate(
         requestRichCandidates: Bool = false,
         forcedLeftSideContext: String? = nil,
-        forcedRightSideContext: String? = nil
+        forcedRightSideContext: String? = nil,
+        allowPrediction: Bool = true
     ) {
         if self.lastOperation != .delete {
             self.backspaceAdjustedPredictionCandidate = nil
@@ -623,8 +659,8 @@ public final class SegmentsManager {
                     leftSideContext: leftSideContext,
                     rightSideContext: rightSideContext,
                     requestRichCandidates: requestRichCandidates,
-                    requireJapanesePrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled,
-                    requireEnglishPrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled
+                    requireJapanesePrediction: allowPrediction && Config.DebugPredictiveTyping().value ? .manualMix : .disabled,
+                    requireEnglishPrediction: allowPrediction && Config.DebugPredictiveTyping().value ? .manualMix : .disabled
                 )
             )
         }
@@ -639,14 +675,342 @@ public final class SegmentsManager {
     @MainActor
     public func beginCandidateSelection(inputStyle: InputStyle) {
         self.insertCompositionSeparator(inputStyle: inputStyle, skipUpdate: true)
-        self.update(requestRichCandidates: true)
+        self.updateRawCandidate(requestRichCandidates: true, allowPrediction: false)
+        self.shouldShowCandidateWindow = true
         self.requestResettingSelection()
+        self.startSentenceConversion()
         self.requestSelectingRow(0)
+    }
+
+    // 既存エンジンの文節境界を優先し、元の全文候補の表記を変えない。
+    static func sentenceClauseCandidates(_ candidate: Candidate, reading: String) -> [Candidate] {
+        guard candidate.actions.isEmpty,
+              candidate.data.map(\.ruby).joined().toKatakana() == reading.toKatakana() else {
+            return [candidate]
+        }
+        var remaining = candidate.data[...]
+        var clauses: [Candidate] = []
+        while !remaining.isEmpty {
+            var prefix = Candidate.makePrefixClauseCandidate(data: remaining)
+            guard !prefix.data.isEmpty, prefix.rubyCount > 0 else {
+                break
+            }
+            prefix.parseTemplate()
+            prefix.isLearningTarget = candidate.isLearningTarget && prefix.isLearningTarget
+            clauses.append(prefix)
+            remaining = remaining.dropFirst(prefix.data.count)
+        }
+        if remaining.isEmpty, clauses.count > 1,
+           clauses.reduce(0, { $0 + $1.rubyCount }) == reading.count,
+           clauses.map(\.text).joined() == candidate.text {
+            return clauses
+        }
+        // 文節境界が得られない複数辞書要素の候補では、元の読みと表記に
+        // 完全に対応する要素境界を選択単位とする。別の候補への差し替えはしない。
+        return Self.alignedSentenceEntries(candidate, reading: reading)
+    }
+
+    private static func alignedSentenceEntries(_ candidate: Candidate, reading: String) -> [Candidate] {
+        guard candidate.data.count > 1,
+              candidate.data.allSatisfy({ !$0.ruby.isEmpty && !$0.word.isEmpty }),
+              candidate.rubyCount == reading.count,
+              candidate.data.map(\.word).joined() == candidate.text else {
+            return [candidate]
+        }
+        return candidate.data.map { entry in
+            Candidate(
+                text: entry.word, value: entry.value(), composingCount: .surfaceCount(entry.ruby.count),
+                lastMid: entry.mid, data: [entry], isLearningTarget: candidate.isLearningTarget
+            )
+        }
+    }
+
+    private static func splitSentenceCandidate(_ candidate: Candidate, reading: String) -> [SentenceClause] {
+        let parts = Self.sentenceClauseCandidates(candidate, reading: reading)
+        return parts.map { part in
+            SentenceClause(length: parts.count == 1 ? reading.count : part.rubyCount, selected: part, choices: [part], loaded: false)
+        }
+    }
+
+    @MainActor
+    private func startSentenceConversion() {
+        let reading = self.convertTarget
+        guard !reading.isEmpty else {
+            return
+        }
+        let full = (self.rawCandidates?.mainResults ?? []).filter {
+            $0.inputable && self.composingText.isWholeComposingText(composingCount: $0.composingCount)
+        }
+        let first = full.first ?? Self.literalCandidate(for: self.composingText)
+        let residual = self.residualRomanCorrection(for: first)
+        // 訂正候補は原文と読みの長さが異なることがある。全文候補として扱い、
+        // 元の入力は変更しない（Esc、元候補への切替、文節長の再調整を可能にする）。
+        if let residual, residual.automatic {
+            let choices = Self.uniqueChoices(first: residual.candidate, alternatives: full + [first, Self.literalCandidate(for: self.composingText)])
+            self.sentenceConversion = .init(clauses: [
+                .init(length: reading.count, selected: residual.candidate, choices: choices, loaded: true)
+            ], residualCorrection: residual.candidate)
+            return
+        }
+        var clauses = Self.splitSentenceCandidate(first, reading: reading)
+        if clauses.count == 1 {
+            clauses[0].choices = full.isEmpty ? [first] : full
+        } else {
+            let firstLength = clauses[0].length
+            let alternatives = (self.rawCandidates?.firstClauseResults ?? []).filter {
+                $0.inputable && self.consumedSurfaceCount($0) == firstLength
+            }
+            // mainResults の第一候補の文節長と firstClauseResults の長さは必ずしも一致しない。
+            let input = self.sentenceInput(start: 0, length: firstLength)
+            let left = self.getCleanLeftSideContext(maxCount: ContextLength.conversion) ?? ""
+            let right = clauses.dropFirst().map(\.selected.text).joined() + (self.getCleanRightSideContext(maxCount: ContextLength.conversion) ?? "")
+            let choices = self.sentenceChoices(for: input, left: left, right: right)
+            clauses[0].choices = Self.uniqueChoices(first: clauses[0].selected, alternatives: alternatives + choices)
+        }
+        clauses[0].loaded = true
+        self.sentenceConversion = .init(clauses: clauses, residualCorrection: residual?.candidate)
+    }
+
+    @MainActor
+    private func residualRomanCorrection(for first: Candidate) -> ResidualRomanEdits.Choice? {
+        guard self.context.residualRomanCorrectionEnabled ?? Config.DebugTypoCorrection().value,
+              !self.didExperienceSegmentEdition,
+              let proposal = ResidualRomanEdits.proposal(self.composingText),
+              first.text.applyingTransform(.fullwidthToHalfwidth, reverse: false)?.contains(proposal.residue) == true else {
+            return nil
+        }
+        let requestOptions = self.options(
+            leftSideContext: self.getCleanLeftSideContext(maxCount: ContextLength.conversion),
+            rightSideContext: self.getCleanRightSideContext(maxCount: ContextLength.conversion),
+            requestRichCandidates: false, requireJapanesePrediction: .disabled, requireEnglishPrediction: .disabled
+        )
+        return Self.selectResidualRomanCorrection(converter: self.kanaKanjiConverter, original: self.composingText, options: requestOptions, proposal: proposal)
+    }
+
+    // 同一の辞書スコアで比較する。打鍵ごとの追加推論、モデル取得、学習は行わない。
+    @MainActor
+    static func selectResidualRomanCorrection(
+        converter: KanaKanjiConverter, original: ComposingText,
+        options: ConvertRequestOptions, proposal: ResidualRomanEdits.Proposal
+    ) -> ResidualRomanEdits.Choice? {
+        var dictionaryOptions = options
+        dictionaryOptions.zenzaiMode = .off
+        dictionaryOptions.N_best = 5
+        dictionaryOptions.requireJapanesePrediction = .disabled
+        dictionaryOptions.requireEnglishPrediction = .disabled
+        dictionaryOptions.typoCorrectionMode = .disabled
+        dictionaryOptions.experimentalZenzaiPredictiveInput = false
+        func dictionaryCandidate(for input: ComposingText) -> Candidate? {
+            let session = converter.createSession()
+            defer { converter.removeSession(session) }
+            let reading = input.convertTarget.toKatakana()
+            let result = try? converter.withSession(session) {
+                converter.requestCandidates(input, options: dictionaryOptions)
+            }
+            return result?.mainResults.first {
+                $0.inputable && !$0.data.isEmpty && $0.actions.isEmpty && $0.value.isFinite
+                    && input.isWholeComposingText(composingCount: $0.composingCount)
+                    && $0.data.map(\.ruby).joined().toKatakana() == reading
+                    && $0.data.map(\.word).joined() == $0.text
+                    && ($0.data.count > 1 || $0.text.toKatakana() != reading)
+            }
+        }
+        // 訂正前後を同じ直接入力表現にして、ローマ字表固有の候補や末尾EOTの影響を除く。
+        var originalReading = ComposingText()
+        originalReading.insertAtCursorPosition(original.convertTarget, inputStyle: .direct)
+        let ordinary = dictionaryCandidate(for: originalReading)
+        let alternatives = proposal.readings.compactMap { reading -> Candidate? in
+            var input = ComposingText()
+            input.insertAtCursorPosition(reading, inputStyle: .direct)
+            guard var candidate = dictionaryCandidate(for: input),
+                  let halfwidth = candidate.text.applyingTransform(.fullwidthToHalfwidth, reverse: false),
+                  !halfwidth.unicodeScalars.contains(where: { $0.isASCII && CharacterSet.letters.contains($0) }) else {
+                return nil
+            }
+            candidate.composingCount = .inputCount(original.input.count)
+            candidate.isLearningTarget = false
+            return candidate
+        }
+        return ResidualRomanEdits.choose(original: ordinary, originalLength: original.convertTarget.count, alternatives: alternatives, allowsAutomatic: proposal.allowsAutomatic)
+    }
+
+    private func consumedSurfaceCount(_ candidate: Candidate) -> Int {
+        var remaining = self.composingText
+        remaining.prefixComplete(composingCount: candidate.composingCount)
+        return self.convertTarget.count - remaining.convertTarget.count
+    }
+
+    private static func literalCandidate(for input: ComposingText) -> Candidate {
+        .init(text: input.convertTarget, value: 0, composingCount: .inputCount(input.input.count), lastMid: 0, data: [], isLearningTarget: false)
+    }
+
+    private static func uniqueChoices(first: Candidate, alternatives: [Candidate]) -> [Candidate] {
+        var seen = Set([first.text])
+        return [first] + alternatives.filter { $0.inputable && seen.insert($0.text).inserted }
+    }
+
+    private func sentenceInput(start: Int, length: Int) -> ComposingText {
+        guard length > 0 else {
+            return ComposingText()
+        }
+        var input = self.composingText
+        _ = input.moveCursorFromCursorPosition(count: input.convertTarget.count - input.convertTargetCursorPosition)
+        if start > 0 {
+            input.prefixComplete(composingCount: .surfaceCount(start))
+        }
+        _ = input.moveCursorFromCursorPosition(count: length - input.convertTargetCursorPosition)
+        return input.prefixToCursorPosition()
+    }
+
+    private func focusedSentenceInput() -> ComposingText? {
+        guard let sentence = self.sentenceConversion else {
+            return nil
+        }
+        if self.wholeSentenceCorrection(self.currentSentenceCandidate(in: sentence), in: sentence) {
+            return self.composingText
+        }
+        let start = sentence.clauses.prefix(sentence.focus).reduce(0) { $0 + $1.length }
+        return self.sentenceInput(start: start, length: sentence.clauses[sentence.focus].length)
+    }
+
+    @MainActor
+    private func sentenceChoices(for input: ComposingText, left: String, right: String) -> [Candidate] {
+        let session = self.kanaKanjiConverter.createSession()
+        defer { self.kanaKanjiConverter.removeSession(session) }
+        var options = self.options(
+            leftSideContext: left, rightSideContext: right, requestRichCandidates: false,
+            requireJapanesePrediction: .disabled, requireEnglishPrediction: .disabled
+        )
+        // 全文の初期候補は既存のZenzai変換を保持する。文節の代替候補は辞書から取得し、再推論を避ける。
+        options.zenzaiMode = .off
+        let result = try? self.kanaKanjiConverter.withSession(session) {
+            self.kanaKanjiConverter.requestCandidates(input, options: options)
+        }
+        return (result?.mainResults ?? []).filter {
+            $0.inputable && input.isWholeComposingText(composingCount: $0.composingCount)
+        }
+    }
+
+    private func wholeSentenceCorrection(_ candidate: Candidate, in sentence: SentenceConversion) -> Bool {
+        sentence.clauses.count > 1 && sentence.focus == 0
+            && (sentence.residualCorrection == candidate || self.typingCorrectionCandidates.contains(where: { $0.text == candidate.text }))
+            && candidate.composingCount == .inputCount(self.composingText.input.count)
+    }
+
+    private func currentSentenceCandidate(in sentence: SentenceConversion) -> Candidate {
+        if let candidates = self.candidates, !candidates.isEmpty {
+            let index = min(max(0, self.selectionIndex ?? 0), candidates.count - 1)
+            return candidates[index]
+        }
+        return sentence.clauses[sentence.focus].selected
+    }
+
+    private func saveSentenceSelection(_ sentence: inout SentenceConversion) -> Bool {
+        let candidate = self.currentSentenceCandidate(in: sentence)
+        guard !self.wholeSentenceCorrection(candidate, in: sentence) else {
+            return false
+        }
+        sentence.clauses[sentence.focus].selected = candidate
+        if !sentence.clauses[sentence.focus].choices.contains(candidate) {
+            sentence.clauses[sentence.focus].choices.insert(candidate, at: 0)
+        }
+        return true
+    }
+
+    @MainActor
+    public func moveSentenceFocus(by count: Int) {
+        guard var sentence = self.sentenceConversion else {
+            return
+        }
+        let next = min(max(0, sentence.focus + count), sentence.clauses.count - 1)
+        guard next != sentence.focus, self.saveSentenceSelection(&sentence) else {
+            return
+        }
+        sentence.focus = next
+        if !sentence.clauses[next].loaded {
+            let start = sentence.clauses.prefix(next).reduce(0) { $0 + $1.length }
+            let input = self.sentenceInput(start: start, length: sentence.clauses[next].length)
+            let left = (self.getCleanLeftSideContext(maxCount: ContextLength.conversion) ?? "") + sentence.clauses.prefix(next).map(\.selected.text).joined()
+            let right = sentence.clauses.dropFirst(next + 1).map(\.selected.text).joined() + (self.getCleanRightSideContext(maxCount: ContextLength.conversion) ?? "")
+            let choices = self.sentenceChoices(for: input, left: left, right: right)
+            sentence.clauses[next].choices = Self.uniqueChoices(first: sentence.clauses[next].selected, alternatives: choices)
+            sentence.clauses[next].loaded = true
+        }
+        self.resetAdditionalCandidates()
+        self.sentenceConversion = sentence
+        self.selectionIndex = self.candidates?.firstIndex(of: sentence.clauses[next].selected) ?? 0
+    }
+
+    @MainActor
+    private func resizeSentenceClause(by count: Int) {
+        guard var sentence = self.sentenceConversion, self.saveSentenceSelection(&sentence) else {
+            return
+        }
+        let start = sentence.clauses.prefix(sentence.focus).reduce(0) { $0 + $1.length }
+        let remaining = self.convertTarget.count - start
+        let length = min(max(1, sentence.clauses[sentence.focus].length + count), remaining)
+        guard length != sentence.clauses[sentence.focus].length else {
+            return
+        }
+        self.clearTypingCorrection()
+        sentence.residualCorrection = nil
+        self.didExperienceSegmentEdition = true
+        let left = (self.getCleanLeftSideContext(maxCount: ContextLength.conversion) ?? "") + sentence.clauses.prefix(sentence.focus).map(\.selected.text).joined()
+        let right = self.getCleanRightSideContext(maxCount: ContextLength.conversion) ?? ""
+        let input = self.sentenceInput(start: start, length: length)
+        let suffix = self.sentenceInput(start: start + length, length: remaining - length)
+        let choices = self.sentenceChoices(for: input, left: left, right: suffix.convertTarget + right)
+        let first = choices.first ?? Self.literalCandidate(for: input)
+        sentence.clauses = Array(sentence.clauses.prefix(sentence.focus))
+        sentence.clauses.append(.init(length: length, selected: first, choices: choices.isEmpty ? [first] : choices, loaded: true))
+        if !suffix.convertTarget.isEmpty {
+            let tail = self.sentenceChoices(for: suffix, left: left + first.text, right: right)
+            let candidate = tail.first ?? Self.literalCandidate(for: suffix)
+            sentence.clauses += Self.splitSentenceCandidate(candidate, reading: suffix.convertTarget)
+        }
+        self.resetAdditionalCandidates()
+        self.sentenceConversion = sentence
+        self.selectionIndex = 0
+    }
+
+    public func cancelSentenceConversion() {
+        if self.sentenceConversion != nil {
+            self.sentenceConversion = nil
+            self.didExperienceSegmentEdition = false
+        }
+    }
+
+    @MainActor
+    public func commitSentenceSelection(replacing candidate: Candidate? = nil) -> String? {
+        guard var sentence = self.sentenceConversion else {
+            return nil
+        }
+        let current = self.currentSentenceCandidate(in: sentence)
+        let selected = candidate ?? current
+        let result: Candidate
+        if self.wholeSentenceCorrection(current, in: sentence) || self.wholeSentenceCorrection(selected, in: sentence) || sentence.clauses.count == 1 {
+            result = selected
+        } else {
+            sentence.clauses[sentence.focus].selected = selected
+            let pieces = sentence.clauses.map(\.selected)
+            result = Candidate(
+                text: pieces.map(\.text).joined(), value: pieces.reduce(0) { $0 + $1.value },
+                composingCount: .inputCount(self.composingText.input.count), lastMid: pieces.last?.lastMid ?? 0,
+                data: pieces.flatMap(\.data), isLearningTarget: pieces.allSatisfy { $0.isLearningTarget && !$0.data.isEmpty }
+            )
+        }
+        if result.isLearningTarget && !result.data.isEmpty {
+            self.withConverter { $0.setCompletedData(result) }
+            self.withConverter { $0.updateLearningData(result) }
+        }
+        self.stopComposition()
+        return result.text
     }
 
     /// - note: 画面更新との整合性を保つため、この関数の実行前に左文脈を取得し、これを引数として与える
     @MainActor public func prefixCandidateCommited(_ candidate: Candidate, leftSideContext: String) {
-        self.acceptedPredictionText = nil
+        self.cancelSentenceConversion()
+        self.heldCompositionText = nil
         self.clearTypingCorrection()
         self.withConverter { $0.setCompletedData(candidate) }
         self.withConverter { $0.updateLearningData(candidate) }
@@ -756,7 +1120,7 @@ public final class SegmentsManager {
         case .none, .replaceSuggestion, .attachDiacritic, .unicodeInput:
             return .hidden
         case .composing, .previewing:
-            if inputState == .composing, self.acceptedPredictionText != nil {
+            if inputState == .composing, self.heldCompositionText != nil {
                 return .hidden
             }
             if self.typingCorrectionTarget == self.convertTarget, Config.DebugTypoCorrection().value,
@@ -814,9 +1178,11 @@ public final class SegmentsManager {
     public func getModifiedRubyCandidate(inputState: InputState, _ transform: (String) -> String) -> Candidate {
         let (ruby, composingCount): (String, ComposingCount) = switch inputState {
         case .selecting:
-            if let selectedRuby = selectedCandidate?.data.map({ $0.ruby }).joined() {
+            if let selectedRuby = selectedCandidate?.data.map({ $0.ruby }).joined(), !selectedRuby.isEmpty {
                 // `selectedCandidate.data` の全ての `ruby` を連結して返す
                 (selectedRuby, .surfaceCount(selectedRuby.count))
+            } else if let input = self.focusedSentenceInput() {
+                (input.convertTarget, .inputCount(input.input.count))
             } else {
                 // 選択範囲なしの場合はconvertTargetを返す
                 (self.convertTarget, .inputCount(self.composingText.input.count))
@@ -845,7 +1211,7 @@ public final class SegmentsManager {
         let targetComposingText: ComposingText
         switch inputState {
         case .selecting:
-            targetComposingText = self.composingText.prefixToCursorPosition()
+            targetComposingText = self.focusedSentenceInput() ?? self.composingText.prefixToCursorPosition()
         case .composing, .previewing, .none, .replaceSuggestion, .attachDiacritic, .unicodeInput:
             targetComposingText = self.composingText
         }
@@ -911,8 +1277,65 @@ public final class SegmentsManager {
         self.isFixingAdditionalCandidateTop = false
     }
 
+    /// 次の入力を開始する前に、選択済みの表記を確定する。
+    /// 句読点では未変換の文も確定するが、入力表の特殊なキー列は従来通り扱う。
+    @MainActor
+    public func commitBeforeContinuingInput(
+        inputState: InputState, pieces: [InputPiece], inputStyle: InputStyle, commit: (String) -> Void
+    ) -> (text: String, consumedInput: Bool)? {
+        guard !self.isEmpty, !pieces.isEmpty else {
+            return nil
+        }
+        let punctuation = Self.continuationPunctuation(pieces: pieces, inputStyle: inputStyle)
+        if inputState == .selecting || inputState == .previewing || (inputState == .composing && self.heldCompositionText != nil) {
+            let text = self.commitMarkedText(inputState: inputState)
+            return self.holdContinuationPunctuation(punctuation, after: text, commit: commit)
+        }
+        guard inputState == .composing, let punctuation, self.composingText.isAtEndIndex else {
+            return nil
+        }
+        // 例: z, のように入力表で別の記号になるキー列は自動確定しない。
+        var probe = self.composingText
+        probe.insertAtCursorPosition(pieces.map { .init(piece: $0, inputStyle: inputStyle) })
+        var finalized = self.composingText
+        finalized.insertAtCursorPosition([.init(piece: .compositionSeparator, inputStyle: inputStyle)])
+        guard probe.convertTarget == finalized.convertTarget + punctuation else {
+            return nil
+        }
+        self.beginCandidateSelection(inputStyle: inputStyle)
+        let text = self.commitMarkedText(inputState: .selecting)
+        return self.holdContinuationPunctuation(punctuation, after: text, commit: commit)
+    }
+
+    /// 文の本体だけを確定し、句読点はEnterまたは次の入力まで保持する。
+    @MainActor
+    private func holdContinuationPunctuation(_ punctuation: String?, after text: String, commit: (String) -> Void) -> (text: String, consumedInput: Bool) {
+        // insertText が同期的に commitComposition を呼び戻すことがある。
+        // 旧 composition が空の間にクライアントへの確定を完了させる。
+        commit(text)
+        guard let punctuation else {
+            return (text, false)
+        }
+        self.insertAtCursorPosition(punctuation, inputStyle: .direct, skipUpdate: true)
+        self.heldCompositionText = punctuation
+        return (text, true)
+    }
+
+    private static func continuationPunctuation(pieces: [InputPiece], inputStyle: InputStyle) -> String? {
+        let intended = pieces.inputString(preferIntention: true)
+        guard pieces.count == 1, ["、", "。", "，", "．"].contains(intended) else {
+            return nil
+        }
+        var probe = ComposingText()
+        probe.insertAtCursorPosition(pieces.map { .init(piece: $0, inputStyle: inputStyle) })
+        return probe.convertTarget == intended ? intended : nil
+    }
+
     @MainActor
     public func commitMarkedText(inputState: InputState) -> String {
+        if inputState == .selecting, let text = self.commitSentenceSelection() {
+            return text
+        }
         let markedText = self.getCurrentMarkedText(inputState: inputState)
         let text = markedText.reduce(into: "") {$0.append(contentsOf: $1.content)}
         if let candidate = self.candidates?.first(where: {$0.text == text}) {
@@ -940,7 +1363,7 @@ public final class SegmentsManager {
     }
 
     public var canRequestTypingCorrection: Bool {
-        guard self.acceptedPredictionText == nil,
+        guard self.heldCompositionText == nil,
               Config.DebugTypoCorrection().value, self.lastOperation == .insert,
               self.composingText.isAtEndIndex, !self.didExperienceSegmentEdition,
               (3 ... 32).contains(self.convertTarget.count) else {
@@ -1159,12 +1582,12 @@ public final class SegmentsManager {
         self.shouldShowCandidateWindow = !self.liveConversionEnabled
         self.updateRawCandidate()
         self.requestResettingSelection()
-        self.acceptedPredictionText = candidate.text
+        self.heldCompositionText = candidate.text
     }
 
     @MainActor
     func acceptTypoCorrectionPredictionCandidate(_ prediction: PredictionCandidate) {
-        self.acceptedPredictionText = nil
+        self.heldCompositionText = nil
         self.clearTypingCorrection()
         self.backspaceAdjustedPredictionCandidate = nil
         self.backspaceTypoCorrectionLock = nil
@@ -1179,7 +1602,7 @@ public final class SegmentsManager {
         }
         self.requestResettingSelection()
         if !self.composingText.isEmpty {
-            self.acceptedPredictionText = prediction.displayText
+            self.heldCompositionText = prediction.displayText
         }
     }
 
@@ -1301,8 +1724,12 @@ public final class SegmentsManager {
         case .none, .attachDiacritic:
             return MarkedText(text: [], selectionRange: .notFound)
         case .composing:
-            let text = if let acceptedPredictionText = self.acceptedPredictionText {
-                acceptedPredictionText
+            if let heldCompositionText = self.heldCompositionText,
+               ["、", "。", "，", "．"].contains(heldCompositionText) {
+                return MarkedText(text: [.init(content: heldCompositionText, focus: .unfocused)], selectionRange: NSRange(location: heldCompositionText.utf16.count, length: 0))
+            }
+            let text = if let heldCompositionText = self.heldCompositionText {
+                heldCompositionText
             } else if self.lastOperation == .delete {
                 // 削除のあとは常にひらがなを示す
                 self.composingText.convertTarget
@@ -1317,6 +1744,13 @@ public final class SegmentsManager {
             }
             return MarkedText(text: [.init(content: text, focus: .none)], selectionRange: .notFound)
         case .previewing:
+            if let sentence = self.sentenceConversion {
+                let selected = self.currentSentenceCandidate(in: sentence)
+                let text = self.wholeSentenceCorrection(selected, in: sentence) ? selected.text : sentence.clauses.enumerated().map {
+                    $0.offset == sentence.focus ? selected.text : $0.element.selected.text
+                }.joined()
+                return MarkedText(text: [.init(content: text, focus: .none)], selectionRange: .notFound)
+            }
             if let fullCandidate = self.rawCandidates?.mainResults.first,
                self.composingText.isWholeComposingText(composingCount: fullCandidate.composingCount) {
                 return MarkedText(text: [.init(content: fullCandidate.text, focus: .none)], selectionRange: .notFound)
@@ -1324,6 +1758,17 @@ public final class SegmentsManager {
                 return MarkedText(text: [.init(content: self.composingText.convertTarget, focus: .none)], selectionRange: .notFound)
             }
         case .selecting:
+            if let sentence = self.sentenceConversion {
+                let selected = self.currentSentenceCandidate(in: sentence)
+                if self.wholeSentenceCorrection(selected, in: sentence) {
+                    return MarkedText(text: [.init(content: selected.text, focus: .focused)], selectionRange: NSRange(location: selected.text.utf16.count, length: 0))
+                }
+                let parts = sentence.clauses.enumerated().map { index, clause in
+                    MarkedText.Element(content: index == sentence.focus ? selected.text : clause.selected.text, focus: index == sentence.focus ? .focused : .unfocused)
+                }
+                let end = parts.prefix(sentence.focus + 1).reduce(0) { $0 + $1.content.utf16.count }
+                return MarkedText(text: parts, selectionRange: NSRange(location: end, length: 0))
+            }
             if let candidates, !candidates.isEmpty {
                 self.selectionIndex = min(self.selectionIndex ?? 0, candidates.count - 1)
                 var afterComposingText = self.composingText
@@ -1687,5 +2132,91 @@ enum TypingTypoEdits {
         }
         result.remove(keys)
         return result.sorted()
+    }
+}
+
+// 標準ローマ字表で日本語の途中に残った子音1文字に限定する。
+// 変換時だけ最大6案（削除1・母音補完5）を評価する。複数英字やカスタム入力表は触らない。
+enum ResidualRomanEdits {
+    struct Proposal {
+        let residue: Character
+        let readings: [String]
+        let allowsAutomatic: Bool
+    }
+
+    struct Choice {
+        let candidate: Candidate
+        let automatic: Bool
+    }
+
+    @MainActor
+    static func proposal(_ input: ComposingText) -> Proposal? {
+        let reading = Array(input.convertTarget)
+        guard (5 ... 160).contains(reading.count), input.isAtEndIndex,
+              let style = input.input.first?.inputStyle,
+              style == .roman2kana || style == .mapped(id: .defaultRomanToKana),
+              input.input.allSatisfy({ $0.inputStyle == style }) else {
+            return nil
+        }
+        let nonKana = reading.indices.filter { !TypingTypoEdits.isKanaReading(String(reading[$0])) }
+        guard nonKana.count == 1, let index = nonKana.first,
+              index >= 2, index < reading.count - 2 else {
+            return nil
+        }
+        let residue = reading[index]
+        // n は未完了の「ん」、x/y/z は変数や特殊キー列と衝突しやすいため対象外。
+        guard "bcdfghjklmpqrstvw".contains(residue),
+              input.input.map(\.piece).inputString().contains(residue) else {
+            return nil
+        }
+        let prefix = String(reading.prefix(index))
+        let suffix = String(reading.dropFirst(index + 1))
+        var proposals = [prefix + suffix]
+        for vowel in "aiueo" {
+            var syllable = ComposingText()
+            syllable.insertAtCursorPosition(String(residue) + String(vowel), inputStyle: style)
+            if TypingTypoEdits.isKanaReading(syllable.convertTarget), syllable.convertTarget.count == 1 {
+                let candidate = prefix + syllable.convertTarget + suffix
+                if !proposals.contains(candidate) {
+                    proposals.append(candidate)
+                }
+            }
+        }
+        // 直後が助詞になりうる場合は識別子との区別が難しい。候補提示に留める。
+        let automatic = residue != "w" && !"はがをにとへでもやの".contains(reading[index + 1])
+            && !["から", "まで", "より", "だけ", "など"].contains(where: { suffix.hasPrefix($0) })
+        return .init(residue: residue, readings: proposals, allowsAutomatic: automatic)
+    }
+
+    static func choose(original: Candidate?, originalLength: Int, alternatives: [Candidate], allowsAutomatic: Bool) -> Choice? {
+        guard originalLength > 0 else {
+            return nil
+        }
+        let baseline = original.map { Double($0.value) / Double(originalLength) }
+        let ranked = alternatives.compactMap { candidate -> (candidate: Candidate, gain: Double)? in
+            guard candidate.value.isFinite, candidate.rubyCount > 0, candidate.text != original?.text else {
+                return nil
+            }
+            let gain = if let baseline {
+                Double(candidate.value) - baseline * Double(candidate.rubyCount)
+            } else {
+                Double(candidate.value) / Double(candidate.rubyCount)
+            }
+            guard gain.isFinite else {
+                return nil
+            }
+            return (candidate, gain)
+        }.sorted { lhs, rhs in
+            if lhs.gain == rhs.gain {
+                return lhs.candidate.rubyCount < rhs.candidate.rubyCount
+            }
+            return lhs.gain > rhs.gain
+        }
+        guard let best = ranked.first, baseline == nil || best.gain >= 2.5 else {
+            return nil
+        }
+        let margin = best.gain - (ranked.dropFirst().first?.gain ?? -.infinity)
+        let automatic = allowsAutomatic && baseline != nil && best.gain >= 6 && margin >= 1.5
+        return .init(candidate: best.candidate, automatic: automatic)
     }
 }

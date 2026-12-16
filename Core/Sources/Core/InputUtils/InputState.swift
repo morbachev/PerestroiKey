@@ -295,7 +295,7 @@ public enum InputState: Sendable, Hashable {
                 // FIXME: ここの動作はmacOSの標準と異なる。具体的には、macOSの標準ではselectingをcomposingに戻して入力を継続する動きになる。
                 return (.commitMarkedTextAndAppendPieceToMarkedText(string), .transition(.composing))
             case .enter:
-                return (.submitSelectedCandidate, .basedOnSubmitCandidate(ifIsEmpty: .none, ifIsNotEmpty: .previewing))
+                return (.commitMarkedText, .transition(.none))
             case .backspace:
                 if event.modifierFlags.contains(.option) {
                     return (.consume, .fallthrough)
@@ -316,10 +316,14 @@ public enum InputState: Sendable, Hashable {
                     if event.modifierFlags.contains(.shift) {
                         return (.editSegment(1), .fallthrough)
                     } else {
-                        return (.submitSelectedCandidate, .basedOnSubmitCandidate(ifIsEmpty: .none, ifIsNotEmpty: .selecting))
+                        return (.moveSentenceFocus(1), .fallthrough)
                     }
-                } else if direction == .left && event.modifierFlags.contains(.shift) {
-                    return (.editSegment(-1), .fallthrough)
+                } else if direction == .left {
+                    if event.modifierFlags.contains(.shift) {
+                        return (.editSegment(-1), .fallthrough)
+                    } else {
+                        return (.moveSentenceFocus(-1), .fallthrough)
+                    }
                 } else if direction == .down {
                     return (.selectNextCandidate, .fallthrough)
                 } else if direction == .up {

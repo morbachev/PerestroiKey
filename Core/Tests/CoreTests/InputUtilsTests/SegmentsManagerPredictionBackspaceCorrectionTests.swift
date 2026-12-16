@@ -190,3 +190,63 @@ func typingCorrectionModelAcceptance() async throws {
     #expect(hits >= 4)
     #expect(falsePositives <= 1)
 }
+
+@MainActor
+@Test func residualRomanCorrectionUsesStandardInputOnly() throws {
+    let reading = "こんかいのかいしゅうによってただしいけっかがぜったいでkてくるとおもいます"
+    for style in [InputStyle.roman2kana, .mapped(id: .defaultRomanToKana)] {
+        var input = ComposingText()
+        input.insertAtCursorPosition("konkainokaishuuniyottetadashiikekkagazettaidektekurutoomoimasu", inputStyle: style)
+        #expect(input.convertTarget == reading)
+        try #require(input.convertTarget.count > 32)
+        let edit = try #require(ResidualRomanEdits.proposal(input))
+        #expect(edit.residue == "k")
+        #expect(edit.readings.first == reading.replacingOccurrences(of: "k", with: ""))
+        #expect(edit.readings.contains(reading.replacingOccurrences(of: "k", with: "か")))
+        #expect(edit.readings.count <= 6)
+        #expect(edit.allowsAutomatic)
+        _ = input.moveCursorFromCursorPosition(count: -1)
+        #expect(ResidualRomanEdits.proposal(input) == nil)
+    }
+    var direct = ComposingText()
+    direct.insertAtCursorPosition(reading, inputStyle: .direct)
+    #expect(ResidualRomanEdits.proposal(direct) == nil)
+    var mixed = ComposingText()
+    mixed.insertAtCursorPosition("zettai", inputStyle: .roman2kana)
+    mixed.insertAtCursorPosition("k", inputStyle: .direct)
+    mixed.insertAtCursorPosition("tekurutoomou", inputStyle: .roman2kana)
+    #expect(ResidualRomanEdits.proposal(mixed) == nil)
+    for keys in ["zettaidetekurutoomou", "zettaipdftekurutoomou", "zettaidextekurutoomou", "zettaideytekurutoomou", "zettaidek", "kzettaidetekuru"] {
+        var input = ComposingText()
+        input.insertAtCursorPosition(keys, inputStyle: .roman2kana)
+        #expect(ResidualRomanEdits.proposal(input) == nil, "Protected or normal input: \(input.convertTarget)")
+    }
+    var ambiguous = ComposingText()
+    ambiguous.insertAtCursorPosition("nyuuryokusurukotmodekiru", inputStyle: .roman2kana)
+    let edit = try #require(ResidualRomanEdits.proposal(ambiguous))
+    #expect(!edit.allowsAutomatic)
+    #expect(edit.readings.contains("にゅうりょくすることもできる"))
+}
+
+@Test func residualRomanCorrectionRequiresScoreMarginBeforePromotion() throws {
+    func candidate(_ text: String, reading: String, value: PValue) -> Candidate {
+        Candidate(text: text, value: value, composingCount: .surfaceCount(reading.count), lastMid: 500, data: [
+            .init(word: text, ruby: reading, cid: 10, mid: 500, value: value)
+        ])
+    }
+    let original = candidate("絶対出kてくる", reading: "ゼッタイデkテクル", value: -40)
+    let corrected = candidate("絶対出てくる", reading: "ゼッタイデテクル", value: -20)
+    let alternative = candidate("絶対出かてくる", reading: "ゼッタイデカテクル", value: -30)
+    let weak = candidate("絶対出けてくる", reading: "ゼッタイデケテクル", value: -39)
+    let best = try #require(ResidualRomanEdits.choose(original: original, originalLength: original.rubyCount, alternatives: [corrected, alternative], allowsAutomatic: true))
+    #expect(best.candidate == corrected)
+    #expect(best.automatic)
+    #expect(ResidualRomanEdits.choose(original: original, originalLength: original.rubyCount, alternatives: [weak], allowsAutomatic: true) == nil)
+    let protected = try #require(ResidualRomanEdits.choose(original: original, originalLength: original.rubyCount, alternatives: [corrected], allowsAutomatic: false))
+    #expect(!protected.automatic)
+    let close = candidate("絶対出かてくる", reading: "ゼッタイデカテクル", value: -25)
+    let uncertain = try #require(ResidualRomanEdits.choose(original: original, originalLength: original.rubyCount, alternatives: [corrected, close], allowsAutomatic: true))
+    #expect(!uncertain.automatic)
+    let noReference = try #require(ResidualRomanEdits.choose(original: nil, originalLength: original.rubyCount, alternatives: [corrected], allowsAutomatic: true))
+    #expect(!noReference.automatic)
+}

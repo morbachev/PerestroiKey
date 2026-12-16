@@ -15,6 +15,7 @@ public enum ClientAction {
     case commitMarkedText
     /// Shift+←→で選択範囲をエディットするコマンド
     case editSegment(Int)
+    case moveSentenceFocus(Int)
 
     /// スペースを押して`.selecting`に入るコマンド
     case enterCandidateSelectionMode
