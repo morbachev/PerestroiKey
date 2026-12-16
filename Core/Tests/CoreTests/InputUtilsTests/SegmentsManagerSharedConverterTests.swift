@@ -84,3 +84,23 @@ import Testing
     manager.activate()
     #expect(manager.isEmpty)
 }
+
+@MainActor
+@Test func temporaryEnglishCompositionKeepsRawTextWithoutConversion() {
+    let manager = SegmentsManager(
+        kanaKanjiConverter: .withDefaultDictionary(),
+        applicationDirectoryURL: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true),
+        containerURL: nil,
+        context: .init(useZenzai: false)
+    )
+    manager.stopJapaneseInput()
+    manager.insertAtCursorPosition(pieces: [.character("A")], inputStyle: .direct, skipUpdate: true)
+    manager.insertAtCursorPosition("pple Love", inputStyle: .direct, skipUpdate: true)
+    manager.deleteBackwardFromCursorPosition(skipUpdate: true)
+    manager.insertAtCursorPosition("e", inputStyle: .direct, skipUpdate: true)
+    #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() == "Apple Love")
+    #expect(manager.requestTypoCorrectionPredictionCandidates().isEmpty)
+    #expect(manager.requestPredictionCandidates().isEmpty)
+    #expect(manager.commitMarkedText(inputState: .composing) == "Apple Love")
+    #expect(manager.isEmpty)
+}

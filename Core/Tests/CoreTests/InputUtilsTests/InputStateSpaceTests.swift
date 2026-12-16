@@ -44,41 +44,107 @@ struct InputStateSpaceTests {
         #expect(text == " ")
     }
 
-    @Test func spaceInJapaneseComposingWithLiveConversionEntersCandidateSelection() {
+    @Test(arguments: [true, false]) func japaneseSpaceSelectsImmediatelyAndAdvances(liveConversion: Bool) {
         let (action, callback) = InputState.composing.event(
             eventCore: spaceEvent,
             userAction: .space(prefersFullWidthWhenInput: false),
             inputLanguage: .japanese,
-            liveConversionEnabled: true,
+            liveConversionEnabled: liveConversion,
             enableDebugWindow: false,
             enableSuggestion: false
         )
-        guard case .enterCandidateSelectionMode = action else {
-            Issue.record("Expected enterCandidateSelectionMode, got \(action)")
+        guard case .enterCandidateSelectionMode = action, case .transition(.selecting) = callback else {
+            Issue.record("First Space must open the candidate list: \(action), \(callback)")
             return
         }
-        guard case .transition(.selecting) = callback else {
-            Issue.record("Expected transition(.selecting), got \(callback)")
+        let (next, nextCallback) = InputState.selecting.event(
+            eventCore: spaceEvent, userAction: .space(prefersFullWidthWhenInput: false), inputLanguage: .japanese,
+            liveConversionEnabled: liveConversion, enableDebugWindow: false, enableSuggestion: false
+        )
+        guard case .selectNextCandidate = next, case .fallthrough = nextCallback else {
+            Issue.record("Second Space must advance: \(next), \(nextCallback)")
+            return
+        }
+        let escapeEvent = KeyEventCore(modifierFlags: [], characters: nil, charactersIgnoringModifiers: nil, keyCode: 53)
+        let (escape, escapeCallback) = InputState.selecting.event(
+            eventCore: escapeEvent, userAction: .escape, inputLanguage: .japanese,
+            liveConversionEnabled: liveConversion, enableDebugWindow: false, enableSuggestion: false
+        )
+        guard case .hideCandidateWindow = escape, case .transition(.composing) = escapeCallback else {
+            Issue.record("Escape must return to composition: \(escape), \(escapeCallback)")
             return
         }
     }
+}
 
-    @Test func spaceInJapaneseComposingWithoutLiveConversionEntersPreview() {
-        let (action, callback) = InputState.composing.event(
-            eventCore: spaceEvent,
-            userAction: .space(prefersFullWidthWhenInput: false),
-            inputLanguage: .japanese,
-            liveConversionEnabled: false,
-            enableDebugWindow: false,
-            enableSuggestion: false
+@Suite("Shift temporary English input")
+struct TemporaryEnglishInputTests {
+    @Test func startsOnlyOnShiftWithASCIILetter() {
+        func event(_ text: String, _ modifiers: KeyEventCore.ModifierFlag) -> KeyEventCore {
+            .init(modifierFlags: modifiers, characters: text, charactersIgnoringModifiers: text.lowercased(), keyCode: 0)
+        }
+        #expect(InputState.startsTemporaryEnglishMode(eventCore: event("A", [.shift])))
+        #expect(!InputState.startsTemporaryEnglishMode(eventCore: event("a", [])))
+        #expect(!InputState.startsTemporaryEnglishMode(eventCore: event("!", [.shift])))
+        #expect(!InputState.startsTemporaryEnglishMode(eventCore: event(" ", [.shift])))
+        #expect(!InputState.startsTemporaryEnglishMode(eventCore: event("A", [.shift, .command])))
+        #expect(!InputState.startsTemporaryEnglishMode(eventCore: event("A", [.shift, .control])))
+        #expect(!InputState.startsTemporaryEnglishMode(eventCore: event("A", [.shift, .option])))
+    }
+
+    @Test(arguments: [true, false]) func keepsEnglishUntilEnter(liveConversion: Bool) {
+        let firstEvent = KeyEventCore(modifierFlags: [.shift], characters: "A", charactersIgnoringModifiers: "a", keyCode: 0)
+        let firstAction = UserAction.getUserAction(eventCore: firstEvent, inputLanguage: .english)
+        let (first, firstCallback) = InputState.none.event(
+            eventCore: firstEvent, userAction: firstAction, inputLanguage: .english,
+            liveConversionEnabled: liveConversion, enableDebugWindow: false, enableSuggestion: false,
+            temporaryEnglishMode: true
         )
-        guard case .enterFirstCandidatePreviewMode = action else {
-            Issue.record("Expected enterFirstCandidatePreviewMode, got \(action)")
+        guard case .appendPieceToMarkedText(let firstPieces) = first,
+              case .transition(.composing) = firstCallback else {
+            Issue.record("Expected temporary composing state")
             return
         }
-        guard case .transition(.previewing) = callback else {
-            Issue.record("Expected transition(.previewing), got \(callback)")
+        #expect(firstPieces.inputString() == "A")
+        let nextEvent = KeyEventCore(modifierFlags: [], characters: "p", charactersIgnoringModifiers: "p", keyCode: 35)
+        let (next, nextCallback) = InputState.composing.event(
+            eventCore: nextEvent, userAction: UserAction.getUserAction(eventCore: nextEvent, inputLanguage: .english),
+            inputLanguage: .english, liveConversionEnabled: liveConversion, enableDebugWindow: false,
+            enableSuggestion: false, temporaryEnglishMode: true
+        )
+        guard case .appendPieceToMarkedText(let nextPieces) = next, case .fallthrough = nextCallback else {
+            Issue.record("Expected continued English composition after releasing Shift")
             return
         }
+        #expect(nextPieces.inputString() == "p")
+        let (space, _) = InputState.composing.event(
+            eventCore: spaceEvent, userAction: .space(prefersFullWidthWhenInput: true), inputLanguage: .english,
+            liveConversionEnabled: liveConversion, enableDebugWindow: false, enableSuggestion: false,
+            temporaryEnglishMode: true
+        )
+        guard case .appendToMarkedText(let text) = space else {
+            Issue.record("Expected a half-width space")
+            return
+        }
+        #expect(text == " ")
+        let enterEvent = KeyEventCore(modifierFlags: [], characters: "\r", charactersIgnoringModifiers: "\r", keyCode: 36)
+        let (enter, enterCallback) = InputState.composing.event(
+            eventCore: enterEvent, userAction: .enter, inputLanguage: .english,
+            liveConversionEnabled: liveConversion, enableDebugWindow: false, enableSuggestion: false,
+            temporaryEnglishMode: true
+        )
+        guard case .commitMarkedText = enter, case .transition(.none) = enterCallback else {
+            Issue.record("Expected Enter to commit and leave composition")
+            return
+        }
+        let (ordinary, ordinaryCallback) = InputState.none.event(
+            eventCore: firstEvent, userAction: firstAction, inputLanguage: .english,
+            liveConversionEnabled: liveConversion, enableDebugWindow: false, enableSuggestion: false
+        )
+        guard case .insertWithoutMarkedText(let ordinaryText) = ordinary, case .fallthrough = ordinaryCallback else {
+            Issue.record("Ordinary English mode should still commit directly")
+            return
+        }
+        #expect(ordinaryText == "A")
     }
 }

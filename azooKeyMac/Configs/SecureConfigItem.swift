@@ -16,7 +16,8 @@ extension StringConfigItem {
 
 extension Config {
     struct OpenAiApiKey: StringConfigItem {
-        static var key: String = "dev.ensan.inputmethod.azooKeyMac.preference.OpenAiApiKey"
+        // 公式版や他の独自ビルドの Keychain 項目を共有しない。
+        static let key = "\(Bundle.main.bundleIdentifier ?? "dev.perestroikey.inputmethod.PerestroiKey").preference.OpenAiApiKey"
 
         private static var cachedValue: String = ""
         private static var isLoaded: Bool = false

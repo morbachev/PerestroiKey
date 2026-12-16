@@ -16,9 +16,6 @@ public enum ClientAction {
     /// Shift+←→で選択範囲をエディットするコマンド
     case editSegment(Int)
 
-    /// previwingに入るコマンド
-    case enterFirstCandidatePreviewMode
-
     /// スペースを押して`.selecting`に入るコマンド
     case enterCandidateSelectionMode
     case submitSelectedCandidate

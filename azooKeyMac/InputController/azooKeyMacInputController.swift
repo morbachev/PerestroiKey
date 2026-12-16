@@ -8,6 +8,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
     var segmentsManager: SegmentsManager
     private(set) var inputState: InputState = .none
     private var inputLanguage: InputLanguage = .japanese
+    private var temporaryEnglishMode = false
     var liveConversionEnabled: Bool {
         Config.LiveConversion().value
     }
@@ -24,6 +25,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
     private var lastPredictionCandidates: [String] = []
     private var lastPredictionUpdateTime: TimeInterval = 0
     private var predictionHideWorkItem: DispatchWorkItem?
+    private var typingCorrectionTask: Task<Void, Never>?
 
     private var replaceSuggestionWindow: NSWindow
     private var replaceSuggestionsViewController: ReplaceSuggestionsViewController
@@ -115,7 +117,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             containerURL: containerURL
         )
 
-        self.appMenu = NSMenu(title: "azooKey")
+        self.appMenu = NSMenu(title: "PerestroiKey")
         self.liveConversionToggleMenuItem = NSMenuItem()
         self.transformSelectedTextMenuItem = NSMenuItem()
 
@@ -145,6 +147,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
 
     @MainActor
     override func activateServer(_ sender: Any!) {
+        self.cancelTypingCorrection()
         super.activateServer(sender)
         // アプリケーションサポートのディレクトリを準備しておく
         self.prepareApplicationSupportDirectory()
@@ -173,6 +176,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
 
     @MainActor
     override func deactivateServer(_ sender: Any!) {
+        self.cancelTypingCorrection()
         self.segmentsManager.deactivate(flushLearningData: false)
         (NSApplication.shared.delegate as? AppDelegate)?.scheduleLearningDataCommit()
         if self.inputState == .replaceSuggestion {
@@ -188,6 +192,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
 
     @MainActor
     override func commitComposition(_ sender: Any!) {
+        self.cancelTypingCorrection()
         // Unicode入力モードの場合は状態だけリセットして終了
         // マウスクリック等でOSがMarkedTextを確定した場合、IME側からは消せないため
         if case .unicodeInput = self.inputState {
@@ -200,6 +205,12 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         let text = self.segmentsManager.commitMarkedText(inputState: self.inputState)
         if let client = sender as? IMKTextInput {
             client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            if self.temporaryEnglishMode {
+                self.switchInputLanguage(.japanese, client: client)
+            }
+        } else if self.temporaryEnglishMode {
+            self.temporaryEnglishMode = false
+            self.inputLanguage = .japanese
         }
         self.inputState = .none
         self.refreshMarkedText()
@@ -215,6 +226,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         }
 
         if let value = value as? NSString {
+            self.cancelTypingCorrection()
             self.client()?.overrideKeyboard(withKeyboardNamed: Config.KeyboardLayout().value.layoutIdentifier)
             let englishMode = value == "com.apple.inputmethod.Roman"
 
@@ -229,8 +241,10 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
                     self.refreshPredictionWindow()
                 }
             } else {
-                // 日本語モードへの切り替え
-                if self.inputLanguage == .english {
+                // 日本語モードへの切り替え。一時英字入力はそのまま確定する。
+                if self.temporaryEnglishMode {
+                    self.commitComposition(sender)
+                } else if self.inputLanguage == .english {
                     self.inputLanguage = .japanese
                     let (clientAction, clientActionCallback) = self.inputState.event(
                         eventCore: .init(modifierFlags: [], characters: nil, charactersIgnoringModifiers: nil, keyCode: 0x00),
@@ -295,7 +309,15 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             return true
         }
 
-        let userAction = UserAction.getUserAction(eventCore: event.keyEventCore, inputLanguage: inputLanguage)
+        let eventCore = event.keyEventCore
+        // 参考実装と同じく、空の日本語入力からのみ一時英字入力へ移行する。
+        if self.inputLanguage == .japanese,
+           self.inputState == .none,
+           self.segmentsManager.isEmpty,
+           InputState.startsTemporaryEnglishMode(eventCore: eventCore) {
+            self.switchInputLanguage(.english, client: client, temporary: true)
+        }
+        let userAction = UserAction.getUserAction(eventCore: eventCore, inputLanguage: inputLanguage)
 
         // 英数キー（keyCode 102）の処理
         if event.keyCode == 102 {
@@ -333,7 +355,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         let aiBackendEnabled = Config.AIBackendPreference().value != .off
 
         // Handle suggest action with selected text check (prevent recursive calls)
-        if case .suggest = userAction {
+        if case .suggest = userAction, !self.temporaryEnglishMode {
             // If AI backend is off, ignore the suggest action
             if !aiBackendEnabled {
                 self.segmentsManager.appendDebugMessage("Suggest action ignored: AI backend is off")
@@ -358,12 +380,13 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         }
 
         let (clientAction, clientActionCallback) = inputState.event(
-            eventCore: event.keyEventCore,
+            eventCore: eventCore,
             userAction: userAction,
             inputLanguage: self.inputLanguage,
             liveConversionEnabled: Config.LiveConversion().value,
             enableDebugWindow: Config.DebugWindow().value,
-            enableSuggestion: aiBackendEnabled
+            enableSuggestion: aiBackendEnabled,
+            temporaryEnglishMode: self.temporaryEnglishMode
         )
         return handleClientAction(clientAction, clientActionCallback: clientActionCallback, client: client)
     }
@@ -390,26 +413,33 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
     // この種のコードは複雑にしかならないので、lintを無効にする
     // swiftlint:disable:next cyclomatic_complexity
     @MainActor func handleClientAction(_ clientAction: ClientAction, clientActionCallback: ClientActionCallback, client: IMKTextInput) -> Bool {
+        // 変換開始・候補選択は訂正処理を中断しない。入力内容を変える操作だけで取り消す。
+        switch clientAction {
+        case .enterCandidateSelectionMode, .showCandidateWindow,
+             .selectNextCandidate, .selectPrevCandidate, .selectCandidatePage,
+             .consume, .fallthrough:
+            break
+        default:
+            self.cancelTypingCorrection()
+        }
         // return only false
         switch clientAction {
         case .showCandidateWindow:
             self.segmentsManager.requestSetCandidateWindowState(visible: true)
         case .hideCandidateWindow:
-            self.segmentsManager.requestSetCandidateWindowState(visible: false)
-        case .enterFirstCandidatePreviewMode:
-            self.segmentsManager.insertCompositionSeparator(inputStyle: self.inputStyle, skipUpdate: false)
+            self.segmentsManager.clearTypingCorrection()
+            self.segmentsManager.requestResettingSelection()
             self.segmentsManager.requestSetCandidateWindowState(visible: false)
         case .enterCandidateSelectionMode:
-            self.segmentsManager.insertCompositionSeparator(inputStyle: self.inputStyle, skipUpdate: true)
-            self.segmentsManager.update(requestRichCandidates: true)
+            self.segmentsManager.beginCandidateSelection(inputStyle: self.inputStyle)
         case .appendToMarkedText(let string):
             // 英語モードの場合は.directでローマ字変換せずそのまま入力
             let inputStyle: InputStyle = self.inputLanguage == .english ? .direct : self.inputStyle
-            self.segmentsManager.insertAtCursorPosition(string, inputStyle: inputStyle)
+            self.segmentsManager.insertAtCursorPosition(string, inputStyle: inputStyle, skipUpdate: self.temporaryEnglishMode)
         case .appendPieceToMarkedText(let pieces):
             // 英語モードの場合は.directでローマ字変換せずそのまま入力
             let inputStyle: InputStyle = self.inputLanguage == .english ? .direct : self.inputStyle
-            self.segmentsManager.insertAtCursorPosition(pieces: pieces, inputStyle: inputStyle)
+            self.segmentsManager.insertAtCursorPosition(pieces: pieces, inputStyle: inputStyle, skipUpdate: self.temporaryEnglishMode)
         case .insertWithoutMarkedText(let string):
             client.insertText(string, replacementRange: NSRange(location: NSNotFound, length: 0))
         case .editSegment(let count):
@@ -430,9 +460,15 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             let inputStyle: InputStyle = self.inputLanguage == .english ? .direct : self.inputStyle
             self.segmentsManager.insertAtCursorPosition(pieces: pieces, inputStyle: inputStyle)
         case .submitSelectedCandidate:
-            self.submitSelectedCandidate()
+            if self.segmentsManager.selectedCandidate == nil, !self.segmentsManager.isEmpty {
+                // 候補が得られない入力でもEnterで未確定文字を確定できるようにする。
+                let text = self.segmentsManager.commitMarkedText(inputState: self.inputState)
+                client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            } else {
+                self.submitSelectedCandidate()
+            }
         case .removeLastMarkedText:
-            self.segmentsManager.deleteBackwardFromCursorPosition()
+            self.segmentsManager.deleteBackwardFromCursorPosition(skipUpdate: self.temporaryEnglishMode)
             self.segmentsManager.requestResettingSelection()
         case .selectPrevCandidate:
             self.segmentsManager.requestSelectingPrevCandidate()
@@ -547,54 +583,75 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             if inputState != .replaceSuggestion {
                 self.replaceSuggestionWindow.orderOut(nil)
             }
-            if inputState == .none {
+            if self.temporaryEnglishMode && inputState != .composing {
+                self.switchInputLanguage(.japanese, client: client)
+            } else if inputState == .none {
                 self.switchInputLanguage(self.inputLanguage, client: client)
             }
             self.inputState = inputState
         case .basedOnBackspace(let ifIsEmpty, let ifIsNotEmpty), .basedOnSubmitCandidate(let ifIsEmpty, let ifIsNotEmpty):
             self.inputState = self.segmentsManager.isEmpty ? ifIsEmpty : ifIsNotEmpty
+            if self.temporaryEnglishMode && self.inputState == .none {
+                self.switchInputLanguage(.japanese, client: client)
+            }
         }
 
         self.refreshMarkedText()
         self.refreshCandidateWindow()
         self.refreshPredictionWindow()
+        self.scheduleTypingCorrection(after: clientAction, client: client)
         return true
     }
 
-    @MainActor func switchInputLanguage(_ language: InputLanguage, client: IMKTextInput) {
+    @MainActor func switchInputLanguage(_ language: InputLanguage, client: IMKTextInput, temporary: Bool = false) {
+        guard let bundleIdentifier = Bundle.main.bundleIdentifier else {
+            return
+        }
+        self.cancelTypingCorrection()
         self.inputLanguage = language
+        self.temporaryEnglishMode = language == .english && temporary
         client.overrideKeyboard(withKeyboardNamed: Config.KeyboardLayout().value.layoutIdentifier)
         switch language {
         case .english:
-            client.selectMode("dev.ensan.inputmethod.azooKeyMac.Roman")
+            client.selectMode("\(bundleIdentifier).Roman")
             self.segmentsManager.stopJapaneseInput()
         case .japanese:
-            client.selectMode("dev.ensan.inputmethod.azooKeyMac.Japanese")
+            client.selectMode("\(bundleIdentifier).Japanese")
         }
     }
 
-    func refreshCandidateWindow() {
+    func refreshCandidateWindow(cursorLocation: NSPoint? = nil) {
+        if self.temporaryEnglishMode {
+            self.candidatesWindow.setIsVisible(false)
+            self.candidatesWindow.orderOut(nil)
+            self.candidatesViewController.hide()
+            return
+        }
         switch self.segmentsManager.getCurrentCandidateWindow(inputState: self.inputState) {
         case .selecting(let candidates, let selectionIndex):
             var rect: NSRect = .zero
-            self.client().attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+            if cursorLocation == nil {
+                self.client().attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+            }
             self.candidatesViewController.showCandidateIndex = true
             let candidatePresentations = self.segmentsManager.makeCandidatePresentations(candidates)
             self.candidatesViewController.updateCandidatePresentations(
                 candidatePresentations,
                 selectionIndex: selectionIndex,
-                cursorLocation: rect.origin
+                cursorLocation: cursorLocation ?? rect.origin
             )
             self.candidatesWindow.orderFront(nil)
         case .composing(let candidates, let selectionIndex):
             var rect: NSRect = .zero
-            self.client().attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+            if cursorLocation == nil {
+                self.client().attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+            }
             self.candidatesViewController.showCandidateIndex = false
             let candidatePresentations = self.segmentsManager.makeCandidatePresentations(candidates)
             self.candidatesViewController.updateCandidatePresentations(
                 candidatePresentations,
                 selectionIndex: selectionIndex,
-                cursorLocation: rect.origin
+                cursorLocation: cursorLocation ?? rect.origin
             )
             self.candidatesWindow.orderFront(nil)
         case .hidden:
@@ -604,8 +661,54 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         }
     }
 
+    @MainActor
+    private func cancelTypingCorrection() {
+        self.typingCorrectionTask?.cancel()
+        self.typingCorrectionTask = nil
+    }
+
+    @MainActor
+    private func scheduleTypingCorrection(after action: ClientAction, client: IMKTextInput) {
+        let immediate: Bool
+        switch action {
+        case .appendToMarkedText, .appendPieceToMarkedText, .commitMarkedTextAndAppendToMarkedText, .commitMarkedTextAndAppendPieceToMarkedText:
+            immediate = false
+        case .enterCandidateSelectionMode:
+            immediate = true
+        default:
+            return
+        }
+        guard self.inputLanguage == .japanese, !self.temporaryEnglishMode,
+              self.segmentsManager.canRequestTypingCorrection, !self.segmentsManager.hasEvaluatedTypingCorrection,
+              self.typingCorrectionTask == nil else {
+            return
+        }
+        var rect: NSRect = .zero
+        client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+        let cursorLocation = rect.origin
+        let leftContext = self.segmentsManager.getCleanLeftSideContext(maxCount: 30) ?? ""
+        self.typingCorrectionTask = Task { @MainActor [weak self] in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(80))
+            }
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            let updated = await self.segmentsManager.refreshTypingCorrection(leftSideContext: leftContext)
+            guard !Task.isCancelled else {
+                return
+            }
+            self.typingCorrectionTask = nil
+            if updated, self.inputLanguage == .japanese, !self.temporaryEnglishMode,
+               [.composing, .previewing, .selecting].contains(self.inputState) {
+                // 遅延処理から入力先への同期問い合わせは行わない。
+                self.refreshCandidateWindow(cursorLocation: cursorLocation)
+            }
+        }
+    }
+
     func refreshPredictionWindow() {
-        guard self.inputState == .composing else {
+        guard self.inputState == .composing, !self.temporaryEnglishMode else {
             self.hidePredictionWindow()
             return
         }
@@ -725,6 +828,8 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
     @MainActor
     private func acceptPredictionCandidate() {
         self.segmentsManager.acceptPredictionCandidate()
+        // 受理前のキャッシュを再表示しない。
+        self.hidePredictionWindow()
     }
 
     private func requestPreferredPredictionCandidates() -> [SegmentsManager.PredictionCandidate] {
@@ -764,7 +869,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             let attributes: [NSAttributedString.Key: Any]? = switch part.focus {
             case .focused: highlight
             case .unfocused: underline
-            case .none: [:]
+            case .none: self.temporaryEnglishMode ? underline : [:]
             }
             text.append(
                 NSAttributedString(
@@ -803,6 +908,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
 extension azooKeyMacInputController: CandidatesViewControllerDelegate {
     func candidateSubmitted() {
         Task { @MainActor in
+            self.cancelTypingCorrection()
             self.submitSelectedCandidate()
             self.inputState = self.segmentsManager.isEmpty ? .none : .previewing
             self.refreshMarkedText()

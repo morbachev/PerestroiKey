@@ -6,7 +6,8 @@
   
 */
 
-CFBundleName = "azooKey";
+CFBundleName = "PerestroiKey";
+CFBundleDisplayName = "PerestroiKey";
 
-com.apple.inputmethod.Roman = "azooKey (English)";
-com.apple.inputmethod.Japanese = "azooKey (日本語)";
+com.apple.inputmethod.Roman = "PerestroiKey (English)";
+com.apple.inputmethod.Japanese = "PerestroiKey (日本語)";

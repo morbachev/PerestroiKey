@@ -51,9 +51,11 @@ private func makePredictionSegmentsManager() -> SegmentsManager {
     manager.insertAtCursorPosition("hida", inputStyle: .roman2kana)
     manager.acceptPredictionCandidate(makeCandidate(text: "←", reading: "ひだり"))
     #expect(manager.convertTarget == "ひだり")
+    #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() == "←")
 
     manager.insertAtCursorPosition("nimagaru", inputStyle: .roman2kana)
     #expect(manager.convertTarget == "ひだりにまがる")
+    #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() != "←")
 }
 
 @MainActor
@@ -63,6 +65,9 @@ private func makePredictionSegmentsManager() -> SegmentsManager {
     manager.acceptPredictionCandidate(makeCandidate(text: "有難う", reading: "ありがとう"))
 
     #expect(manager.convertTarget == "ありがとう")
+    #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() == "有難う")
+    #expect(manager.commitMarkedText(inputState: .composing) == "有難う")
+    #expect(manager.isEmpty)
 }
 
 @MainActor
@@ -87,4 +92,32 @@ private func makePredictionSegmentsManager() -> SegmentsManager {
     manager.acceptTypoCorrectionPredictionCandidate(prediction)
 
     #expect(manager.convertTarget == "こんばんは")
+    #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() == "今晩は")
+    #expect(manager.commitMarkedText(inputState: .composing) == "今晩は")
+    #expect(manager.isEmpty)
+}
+
+@MainActor
+@Test func testAcceptedPredictionDoesNotSurviveBackspaceOrExplicitConversion() throws {
+    let manager = makePredictionSegmentsManager()
+    manager.insertAtCursorPosition("arigat", inputStyle: .roman2kana)
+    manager.acceptPredictionCandidate(makeCandidate(text: "有難う", reading: "ありがとう"))
+    manager.deleteBackwardFromCursorPosition(skipUpdate: true)
+    #expect(manager.convertTarget == "ありがと")
+    #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() == "ありがと")
+    manager.stopComposition()
+    manager.insertAtCursorPosition("arigat", inputStyle: .roman2kana)
+    manager.acceptPredictionCandidate(makeCandidate(text: "有難う", reading: "ありがとう"))
+    manager.beginCandidateSelection(inputStyle: .roman2kana)
+    guard case .selecting(let candidates, let selectionIndex) = manager.getCurrentCandidateWindow(inputState: .selecting), candidates.count >= 2 else {
+        Issue.record("First Space must expose at least two ordinary conversion candidates")
+        return
+    }
+    #expect(selectionIndex == 0)
+    #expect(manager.selectedCandidate == candidates[0])
+    manager.requestSelectingNextCandidate()
+    #expect(manager.selectedCandidate == candidates[1])
+    #expect(manager.getCurrentMarkedText(inputState: .selecting).first(where: { $0.focus == .focused })?.content == candidates[1].text)
+    manager.stopComposition()
+    #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined().isEmpty)
 }

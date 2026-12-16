@@ -1,133 +1,77 @@
-# azooKey on macOS
+# PerestroiKey
 
-[azooKey](https://github.com/ensan-hcl/azooKey)のmacOS版です。高精度なニューラルかな漢字変換エンジン「Zenzai」を導入した、オープンソースの日本語入力システムです。
+[azooKey for macOS](https://github.com/azooKey/azooKey-Desktop) をベースにした、個人利用向けの非公式フォークです。
 
-**現在アルファ版のため、動作は一切保証できません**。
+基準: [v0.1.5](https://github.com/azooKey/azooKey-Desktop/tree/v0.1.5) / [`e849861`](https://github.com/azooKey/azooKey-Desktop/commit/e849861b628a5c742129c2d939775d4c2a10cd6e)。
 
-## 動作環境
+## 主な変更
 
-macOS 15で動作確認しています。macOS 14およびmacOS 26でも利用できますが、動作は検証していません。
+- 日本語入力中に Shift＋英字で一時英字入力を開始し、Enter で確定すると日本語に復帰します。半角スペースにも対応します。
+- 既存の入力用 N-gram モデルを利用して、通常の変換候補に誤入力の訂正候補を最大1件追加します。元の候補は維持し、入力を強制置換しません。ライブ変換OFFでも利用できます。訂正機能・モデルの設定が必要です。
+- ライブ変換OFFでも最初の Space で候補選択を開始し、次の Space で次候補へ進みます。Tab で受理した予測候補は Enter でそのまま確定できます。
 
-## リリース版インストール
+変換エンジン・辞書・学習機能などの本家由来の機能を利用しています。独自の言語モデルは配布しません。入力訂正はローカルで行います。本家の任意の外部AI連携機能は別機能です。
 
-[Releases](https://github.com/ensan-hcl/azooKey-Desktop/releases)から`.pkg`ファイルをダウンロードして、インストールしてください。
+## ローカルビルド
 
-その後、以下の手順で利用できます。
+開発環境は macOS、Xcode 27.3、Git LFS、SwiftLint です。個人用 Apple Development 署名を使用します。有料の Developer ID 署名や公証は本フォークの対象外です。
 
-- macOSからログアウトし、再ログイン
-- 「設定」>「キーボード」>「入力ソース」を編集>「+」ボタン>「日本語」>azooKeyを追加>完了
-- メニューバーアイコンからazooKeyを選択
-
-### Install with Homebrew
-または、Homebrewを用いてインストールすることもできます。
-
-```bash
-brew install azooKey
-```
-この場合も上記のログアウト・再ログイン後の設定は必要です。
-アップグレードは以下のコマンドで実行できますが、再起動が必要になることがあります。
-
-```bash
-brew upgrade azooKey
-```
-
-## コミュニティ
-
-azooKey on macOSの開発に参加したい方、使い方に質問がある方、要望や不具合報告がある方は、ぜひ[azooKeyのDiscordサーバ](https://discord.gg/dY9gHuyZN5)にご参加ください。
-
-
-### azooKey on macOSを支援する
-
-GitHub Sponsorsをご利用ください。
-
-
-## 機能
-
-* ニューラルかな漢字変換システム「Zenzai」による高精度な変換
-  * プロフィールプロンプト機能
-  * 履歴学習機能
-  * ユーザ辞書機能
-  * 個人最適化システム「[Tuner](https://github.com/azooKey/Tuner)」との連携機能
-* LLMによる「いい感じ変換」機能
-* ライブ変換
-* AZIKのネイティブサポート
-
-
-## 開発ガイド
-
-コントリビュート歓迎です！！
-
-### 必要な環境
-* macOS 15+
-* Xcode 26.1+
-* Git LFS（必須。Hugging Face上のsubmoduleがLFSを利用しているため、未導入だとモデル重みが取得できません）
-* SwiftLint
+フォークのリポジトリを clone した後、そのディレクトリで以下を実行します。
 
 ```bash
 brew install git-lfs swiftlint
 git lfs install
-```
-
-### 開発版のビルド・デバッグ
-
-#### 1. クローン
-
-submoduleにzenzのgguf重みと言語モデル（`.marisa`）が含まれるため、`--recursive`と Git LFS の有効化が必須です。
-
-```bash
-git lfs install        # 未実行の場合のみ
-git clone https://github.com/azooKey/azooKey-Desktop --recursive
-cd azooKey-Desktop
-```
-
-既にcloneしていてsubmoduleやLFSが揃っていない場合は以下を実行してください。
-
-```bash
-git submodule update --init
-git -C azooKeyMac/Resources/zenz-v3.1-small-gguf lfs pull
+git submodule update --init --recursive
+git -C azooKeyMac/Resources/gguf lfs pull
 git -C azooKeyMac/Resources/base_n5_lm lfs pull
 ```
 
-重みファイルが正しく取得できているか、サイズで確認できます（数十MB以上あればLFSの実体、134B程度ならポインタのままです）。
+モデルは本家が指定するサブモジュールから取得します。GGUF の実体が取得されていることを確認してください。誤入力訂正用の追加モデルはアプリの既存の設定画面から取得します。モデル・辞書の利用条件は各配布元を確認してください。
 
-```bash
-ls -lh azooKeyMac/Resources/zenz-v3.1-small-gguf/ggml-model-Q5_K_M.gguf
+- [zenz-v3.2-small-gguf](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf)（配布ページの表示: Apache-2.0）
+- [input_n5_lm_v1](https://huggingface.co/Miwa-Keita/input_n5_lm_v1)（配布ページの表示: Apache-2.0）
+- [base_n5_lm](https://huggingface.co/Miwa-Keita/base_n5_lm)（配布ページ上でライセンス明示を確認できないため、本フォークでは重みを再配布しません）
+
+いずれも本家指定の取得先を利用し、モデル本体をこのフォークへ追加しません。外部AI連携は既定でOFFです。OpenAI APIキーのKeychain項目は独自版のBundle IDで分離し、公式版から自動移行しません。
+
+### 個人用署名設定
+
+Xcode で自身の Apple Development 証明書を用意し、`security find-identity -v -p codesigning` で有効な署名IDを確認します。`build/PerestroiKey.local.xcconfig` を作成し、次の例の値を自分のものに変更してください（このファイルは Git 管理外です）。
+
+```xcconfig
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+PK_BUNDLE_ID = dev.yourname.inputmethod.PerestroiKey
+PK_APP_GROUP = YOUR_TEAM_ID.com.perestroikey.mac
 ```
 
-#### 2. 署名の設定（初回のみ）
-
-`install.sh` はアーカイブビルドを行うため、Xcode上で署名設定が通っている必要があります。Apple Developer Programに加入していない場合は、Personal Teamでの署名に切り替えてください。
-
-* `azooKeyMac.xcodeproj` を Xcode で開く
-* azooKeyMac ターゲット → Signing & Capabilities で Team を自身の Personal Team に変更
-* リポジトリ内のバンドルID（`dev.ensan.inputmethod.azooKeyMac` など）を、自身の所有するプレフィックスに一括置換（例: `dev.yourname.inputmethod.azooKeyMac`）
-
-#### 3. ビルド＆インストール
+公式版の識別子・App Group は使用しないでください。既に独自版を使っている場合は、その識別子・App Group を維持することでデータ領域を変更せずに更新できます。
 
 ```bash
-./install.sh
+swiftlint --quiet --strict
+swift test --package-path Core
+xcodebuild -project azooKeyMac.xcodeproj -scheme azooKeyMac \
+  -configuration Release -destination 'generic/platform=macOS' \
+  -derivedDataPath build/azooKey-custom-signing \
+  -xcconfig build/PerestroiKey.local.xcconfig \
+  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Development' \
+  CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES REGISTER_APP_GROUPS=NO \
+  PROVISIONING_PROFILE_SPECIFIER='' PROVISIONING_PROFILE='' build
 ```
 
-`.pkg`によるインストールと同等の状態になります。その後、上記の「リリース版インストール」の手順（ログアウト→入力ソース追加）を行ってください。
+署名済み成果物は `build/azooKey-custom-signing/Build/Products/Release/PerestroiKey.app` に生成されます。`codesign --verify --deep --strict` で検証してください。初回インストールでは `/Library/Input Methods/PerestroiKey.app` が存在しないことを確認してから `sudo ditto` で配置し、ログアウト・再ログイン後にシステム設定の入力ソースから PerestroiKey を追加します。更新時は別の入力ソースへ切り替えて独自版を終了し、旧独自版を入力ソースのディレクトリ外に退避してから配置します。公式版の `azooKeyMac.app` は削除・上書きしないでください。
 
-開発中はazooKeyのプロセスをkillすることで最新版を反映することが出来ます。また、必要に応じて入力ソースからazooKeyを削除して再度追加する、macOSからログアウトして再ログインするなど、リセットが必要になる場合があります。
+このフォークでは配布用インストーラー、公証スクリプト、ビルド済みアプリ、モデルの独自配布を行いません。継続的な更新やサポートも保証しません。
 
-### 開発時のトラブルシューティング
+## ライセンス・クレジット
 
-`install.sh`でビルドが成功しない場合、以下をご確認ください。
+本家の [MIT License](LICENSE) と著作権表記を維持しています。依存ライブラリ・辞書・モデル・第三者資産のライセンスはそれぞれの配布元に従います。
 
-* 署名エラーで失敗する場合は、上記「署名の設定」が完了しているかを確認してください（Team変更とバンドルID置換の両方が必要です）
-* 「Packages are not supported when using legacy build locations, but the current project has them enabled.」と表示される場合は[https://qiita.com/glassmonkey/items/3e8203900b516878ff2c](https://qiita.com/glassmonkey/items/3e8203900b516878ff2c)を参考に、Xcodeの設定をご確認ください
-* Xcode 26.0ではビルドできない可能性があります。Xcode 16系または26.1以降をご利用ください。
+- 本家 [azooKey-Desktop](https://github.com/azooKey/azooKey-Desktop) と [AzooKeyKanaKanjiConverter](https://github.com/azooKey/AzooKeyKanaKanjiConverter) の開発者・コントリビューターに感謝します。
+- Shift 英字入力の参考実装: [thr3a のコミット](https://github.com/thr3a/azooKey-Desktop/commit/aa9b8ab891107e30f6ca40360b80766beb263139) / [解説記事](https://blog.turai.work/entry/20260214/1771077781)。
+- 本家の誤入力訂正に関する関連PR: [#294](https://github.com/azooKey/azooKey-Desktop/pull/294)、[#297](https://github.com/azooKey/azooKey-Desktop/pull/297)、[#301](https://github.com/azooKey/azooKey-Desktop/pull/301)。
+- 本家の開発資料・コミュニティ情報は [基準版README](https://github.com/azooKey/azooKey-Desktop/blob/e849861b628a5c742129c2d939775d4c2a10cd6e/README.md) を参照してください。
 
-変換精度がリリース版に比べて悪いと感じた場合、以下をご確認ください。
-* Git LFSが導入されていない環境では、重みファイルがローカル環境に落とせていない場合があります。`azooKeyMac/Resources/zenz-v3.1-small-gguf/ggml-model-Q5_K_M.gguf` が数十MB以上あるかを確認し、ポインタのままであれば `git -C azooKeyMac/Resources/zenz-v3.1-small-gguf lfs pull` を実行してください
-
-### pkgファイルの作成
-`pkgbuild.sh`によって配布用のdmgファイルを作成できます。`build/azooKeyMac.app` としてDeveloper IDで署名済みの.appを配置してください。
-
-### v1.0リリースに向けて
-[meta: v1.0のリリースに向けたロードマップ（#181）](https://github.com/azooKey/azooKey-Desktop/issues/181)をご覧ください．
+以下は本家READMEから引き継いだ参考資料・謝辞です。
 
 ## Community Forks
 

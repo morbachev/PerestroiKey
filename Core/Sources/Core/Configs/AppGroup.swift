@@ -1,7 +1,10 @@
 import Foundation
 
 public enum AppGroup {
-    public static let azooKeyMacIdentifier = "group.com.azookey.mac"
+    // 署名時の設定をアプリの Info.plist と entitlement で共有する。
+    // Core 単体テストなど、アプリバンドルがない場合も本家の領域は使用しない。
+    public static let azooKeyMacIdentifier = Bundle.main.object(forInfoDictionaryKey: "PerestroiKeyAppGroup") as? String
+        ?? "group.com.perestroikey.mac"
 
     #if os(macOS)
     public static func containerURL(fileManager: FileManager = .default) -> URL? {

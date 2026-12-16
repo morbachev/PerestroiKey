@@ -1,3 +1,4 @@
+import EfficientNGram
 import Foundation
 import KanaKanjiConverterModuleWithDefaultDictionary
 
@@ -63,6 +64,8 @@ public final class SegmentsManager {
         Config.ZenzaiPersonalizationLevel().value
     }
     private var rawCandidates: ConversionResult?
+    // Tabで受理した表示文字列。読みは追加入力のために保持する。
+    private var acceptedPredictionText: String?
 
     private var selectionIndex: Int?
     private var didExperienceSegmentEdition = false
@@ -81,6 +84,9 @@ public final class SegmentsManager {
     private var suggestSelectionIndex: Int?
     private var backspaceAdjustedPredictionCandidate: PredictionCandidate?
     private var backspaceTypoCorrectionLock: BackspaceTypoCorrectionLock?
+    private var typingCorrectionTarget: String?
+    private var typingCorrectionCandidates: [Candidate] = []
+    private var typingCorrectionInsertionIndex = 1
 
     public struct PredictionCandidate: Sendable, Equatable {
         public var displayText: String
@@ -273,6 +279,8 @@ public final class SegmentsManager {
     @MainActor
     /// この入力を打ち切る
     public func stopComposition() {
+        self.acceptedPredictionText = nil
+        self.clearTypingCorrection()
         self.composingText.stopComposition()
         self.withConverter { $0.stopComposition() }
         self.rawCandidates = nil
@@ -289,6 +297,8 @@ public final class SegmentsManager {
     @MainActor
     /// 日本語入力自体をやめる
     public func stopJapaneseInput() {
+        self.acceptedPredictionText = nil
+        self.clearTypingCorrection()
         self.rawCandidates = nil
         self.didExperienceSegmentEdition = false
         self.lastOperation = .other
@@ -304,12 +314,16 @@ public final class SegmentsManager {
     /// 変換キーを押したタイミングで入力の区切りを示す
     @MainActor
     public func insertCompositionSeparator(inputStyle: InputStyle, skipUpdate: Bool = false) {
+        self.acceptedPredictionText = nil
         guard self.composingText.input.last?.piece != .compositionSeparator else {
             // すでに末尾がcompositionSeparatorの場合は何もしない
             return
         }
         self.lastInputStyle = inputStyle
         self.composingText.insertAtCursorPosition([.init(piece: .compositionSeparator, inputStyle: inputStyle)])
+        if self.typingCorrectionTarget != self.convertTarget {
+            self.clearTypingCorrection()
+        }
         self.lastOperation = .insert
         if !skipUpdate {
             self.updateRawCandidate()
@@ -317,20 +331,30 @@ public final class SegmentsManager {
     }
 
     @MainActor
-    public func insertAtCursorPosition(_ string: String, inputStyle: InputStyle) {
+    public func insertAtCursorPosition(_ string: String, inputStyle: InputStyle, skipUpdate: Bool = false) {
+        self.acceptedPredictionText = nil
+        self.clearTypingCorrection()
         self.lastInputStyle = inputStyle
         self.composingText.insertAtCursorPosition(string, inputStyle: inputStyle)
         self.lastOperation = .insert
+        if skipUpdate {
+            return
+        }
         // ライブ変換がオフの場合は変換候補ウィンドウを出したい
         self.shouldShowCandidateWindow = !self.liveConversionEnabled
         self.updateRawCandidate()
     }
 
     @MainActor
-    public func insertAtCursorPosition(pieces: [InputPiece], inputStyle: InputStyle) {
+    public func insertAtCursorPosition(pieces: [InputPiece], inputStyle: InputStyle, skipUpdate: Bool = false) {
+        self.acceptedPredictionText = nil
+        self.clearTypingCorrection()
         self.lastInputStyle = inputStyle
         self.composingText.insertAtCursorPosition(pieces.map { .init(piece: $0, inputStyle: inputStyle) })
         self.lastOperation = .insert
+        if skipUpdate {
+            return
+        }
         // ライブ変換がオフの場合は変換候補ウィンドウを出したい
         self.shouldShowCandidateWindow = !self.liveConversionEnabled
         self.updateRawCandidate()
@@ -338,6 +362,7 @@ public final class SegmentsManager {
 
     @MainActor
     public func editSegment(count: Int) {
+        self.acceptedPredictionText = nil
         // 現在選ばれているprefix candidateが存在する場合、まずそれに合わせてカーソルを移動する
         if let selectionIndex, let candidates, candidates.indices.contains(selectionIndex) {
             var afterComposingText = self.composingText
@@ -360,6 +385,7 @@ public final class SegmentsManager {
             // 最初にある場合は一つ右に進める
             _ = self.composingText.moveCursorFromCursorPosition(count: 1)
         }
+        self.clearTypingCorrection()
         self.lastOperation = .editSegment
         self.didExperienceSegmentEdition = true
         self.shouldShowCandidateWindow = true
@@ -368,7 +394,9 @@ public final class SegmentsManager {
     }
 
     @MainActor
-    public func deleteBackwardFromCursorPosition(count: Int = 1) {
+    public func deleteBackwardFromCursorPosition(count: Int = 1, skipUpdate: Bool = false) {
+        self.acceptedPredictionText = nil
+        self.clearTypingCorrection()
         var previousComposingText = self.composingText.prefixToCursorPosition()
         if !self.composingText.isAtEndIndex {
             // 右端に持っていく
@@ -379,6 +407,9 @@ public final class SegmentsManager {
         }
         self.composingText.deleteBackwardFromCursorPosition(count: count)
         self.lastOperation = .delete
+        if skipUpdate {
+            return
+        }
         // ライブ変換がオフの場合は変換候補ウィンドウを出したい
         self.shouldShowCandidateWindow = !self.liveConversionEnabled
         self.updateRawCandidate()
@@ -432,7 +463,7 @@ public final class SegmentsManager {
             : rawCandidates
     }
 
-    private var rawCandidatesList: [Candidate]? {
+    private var ordinaryCandidatesList: [Candidate]? {
         guard let rawCandidates else {
             return nil
         }
@@ -450,6 +481,29 @@ public final class SegmentsManager {
         } else {
             return rawCandidates.mainResults
         }
+    }
+
+    private var rawCandidatesList: [Candidate]? {
+        guard let ordinary = self.ordinaryCandidatesList else {
+            return nil
+        }
+        guard self.typingCorrectionTarget == self.convertTarget, Config.DebugTypoCorrection().value,
+              !self.didExperienceSegmentEdition else {
+            return ordinary
+        }
+        let corrected = self.typingCorrectionCandidates.map { candidate in
+            var candidate = candidate
+            candidate.composingCount = .inputCount(self.composingText.input.count)
+            return candidate
+        }
+        return Self.mergeTypingCorrectionCandidates(ordinary: ordinary, corrected: corrected, insertionIndex: self.typingCorrectionInsertionIndex)
+    }
+
+    static func mergeTypingCorrectionCandidates(ordinary: [Candidate], corrected: [Candidate], insertionIndex: Int) -> [Candidate] {
+        var seen = Set(ordinary.map(\.text))
+        let additions = corrected.filter { $0.inputable && seen.insert($0.text).inserted }.prefix(1)
+        let index = min(max(1, insertionIndex), ordinary.count)
+        return Array(ordinary.prefix(index)) + additions + ordinary.dropFirst(index)
     }
 
     private var candidateOffsetByAdditionalCandidates: Int {
@@ -582,8 +636,18 @@ public final class SegmentsManager {
         self.shouldShowCandidateWindow = true
     }
 
+    @MainActor
+    public func beginCandidateSelection(inputStyle: InputStyle) {
+        self.insertCompositionSeparator(inputStyle: inputStyle, skipUpdate: true)
+        self.update(requestRichCandidates: true)
+        self.requestResettingSelection()
+        self.requestSelectingRow(0)
+    }
+
     /// - note: 画面更新との整合性を保つため、この関数の実行前に左文脈を取得し、これを引数として与える
     @MainActor public func prefixCandidateCommited(_ candidate: Candidate, leftSideContext: String) {
+        self.acceptedPredictionText = nil
+        self.clearTypingCorrection()
         self.withConverter { $0.setCompletedData(candidate) }
         self.withConverter { $0.updateLearningData(candidate) }
         self.composingText.prefixComplete(composingCount: candidate.composingCount)
@@ -689,10 +753,17 @@ public final class SegmentsManager {
 
     public func getCurrentCandidateWindow(inputState: InputState) -> CandidateWindow {
         switch inputState {
-        case .none, .previewing, .replaceSuggestion, .attachDiacritic, .unicodeInput:
+        case .none, .replaceSuggestion, .attachDiacritic, .unicodeInput:
             return .hidden
-        case .composing:
-            if !self.liveConversionEnabled, let firstCandidate = self.rawCandidates?.mainResults.first {
+        case .composing, .previewing:
+            if inputState == .composing, self.acceptedPredictionText != nil {
+                return .hidden
+            }
+            if self.typingCorrectionTarget == self.convertTarget, Config.DebugTypoCorrection().value,
+               !self.typingCorrectionCandidates.isEmpty, let candidates = self.candidates, !candidates.isEmpty {
+                return .composing(Array(candidates.prefix(4)), selectionIndex: 0)
+            }
+            if inputState == .composing, !self.liveConversionEnabled, let firstCandidate = self.rawCandidates?.mainResults.first {
                 return .composing([firstCandidate], selectionIndex: 0)
             } else {
                 return .hidden
@@ -862,6 +933,125 @@ public final class SegmentsManager {
         suggestSelectionIndex = nil
     }
 
+    public func clearTypingCorrection() {
+        self.typingCorrectionTarget = nil
+        self.typingCorrectionCandidates = []
+        self.typingCorrectionInsertionIndex = 1
+    }
+
+    public var canRequestTypingCorrection: Bool {
+        guard self.acceptedPredictionText == nil,
+              Config.DebugTypoCorrection().value, self.lastOperation == .insert,
+              self.composingText.isAtEndIndex, !self.didExperienceSegmentEdition,
+              (3 ... 32).contains(self.convertTarget.count) else {
+            return false
+        }
+        let kanaCount = self.convertTarget.filter { TypingTypoEdits.isKanaReading(String($0)) }.count
+        return kanaCount >= 2 && self.convertTarget.unicodeScalars.allSatisfy {
+            (0x3041 ... 0x3096).contains($0.value) || (0x30A1 ... 0x30FA).contains($0.value) || $0.value == 0x30FC || (97 ... 122).contains($0.value)
+        }
+    }
+
+    public var hasEvaluatedTypingCorrection: Bool {
+        self.typingCorrectionTarget == self.convertTarget
+    }
+
+    @MainActor
+    private func rawTypingCorrectionAlternatives() -> [String] {
+        guard self.lastInputStyle == .mapped(id: .defaultRomanToKana) || self.lastInputStyle == .roman2kana else {
+            return []
+        }
+        // 変換テーブルを自作せず、実際の入力キーを既存の変換テーブルに通す。
+        let keys = self.composingText.input.map(\.piece).inputString()
+        return TypingTypoEdits.rawReadings(keys, inputStyle: self.lastInputStyle)
+    }
+
+    @MainActor
+    public func refreshTypingCorrection(leftSideContext: String) async -> Bool {
+        guard self.canRequestTypingCorrection, !self.hasEvaluatedTypingCorrection,
+              DebugTypoCorrectionWeights.canReadRequiredWeightFiles(modelDirectoryURL: self.downloadedInputN5LMDir) else {
+            return false
+        }
+        let target = self.convertTarget
+        let alternatives = self.rawTypingCorrectionAlternatives()
+        let readings = await TypingTypoRanker.shared.rank(
+            target: target, leftContext: leftSideContext, rawAlternatives: alternatives, modelDirectory: self.downloadedInputN5LMDir
+        )
+        guard !Task.isCancelled, self.canRequestTypingCorrection, self.convertTarget == target,
+              !self.hasEvaluatedTypingCorrection else {
+            return false
+        }
+        // 別の読みを通常変換のセッションに混ぜない。候補だけを取り出し、
+        // 元の入力の全範囲に対応させる。学習データには誤打鍵を登録しない。
+        let requestOptions = self.options(
+            leftSideContext: leftSideContext, rightSideContext: nil, requestRichCandidates: false,
+            requireJapanesePrediction: .disabled, requireEnglishPrediction: .disabled
+        )
+        let candidate = Self.selectTypingCorrectionCandidate(
+            converter: self.kanaKanjiConverter, original: self.composingText,
+            options: requestOptions, readings: readings
+        )
+        let candidates = candidate.map { [$0] } ?? []
+        self.typingCorrectionTarget = target
+        self.typingCorrectionCandidates = candidates
+        // 選択中の候補より後ろに追加することで、遅れて届いた候補が選択をずらさない。
+        self.typingCorrectionInsertionIndex = max(1, (self.selectionIndex ?? 0) - self.candidateOffsetByAdditionalCandidates + 1)
+        return !candidates.isEmpty
+    }
+
+    /// 同じ辞書変換条件で原文と訂正案を比較する。Zenzaiの順位や予測補完のスコアは混ぜない。
+    @MainActor
+    static func selectTypingCorrectionCandidate(
+        converter: KanaKanjiConverter, original: ComposingText,
+        options: ConvertRequestOptions, readings: [String]
+    ) -> Candidate? {
+        guard !readings.isEmpty else {
+            return nil
+        }
+        var dictionaryOptions = options
+        dictionaryOptions.zenzaiMode = .off
+        dictionaryOptions.requireJapanesePrediction = .disabled
+        dictionaryOptions.requireEnglishPrediction = .disabled
+        dictionaryOptions.typoCorrectionMode = .disabled
+        dictionaryOptions.experimentalZenzaiPredictiveInput = false
+
+        func dictionaryCandidate(for input: ComposingText) -> Candidate? {
+            let session = converter.createSession()
+            defer { converter.removeSession(session) }
+            let reading = input.convertTarget.toKatakana()
+            let result = try? converter.withSession(session) {
+                converter.requestCandidates(input, options: dictionaryOptions)
+            }
+            return result?.mainResults.first {
+                $0.inputable && !$0.data.isEmpty && $0.actions.isEmpty && $0.value.isFinite
+                    && input.isWholeComposingText(composingCount: $0.composingCount)
+                    && $0.data.map(\.ruby).joined().toKatakana() == reading
+            }
+        }
+
+        let ordinary = dictionaryCandidate(for: original)
+        for reading in readings {
+            var correctedText = ComposingText()
+            correctedText.insertAtCursorPosition(reading, inputStyle: .direct)
+            guard var candidate = dictionaryCandidate(for: correctedText) else {
+                continue
+            }
+            if let ordinary {
+                guard candidate.text != ordinary.text,
+                      TypingTypoEdits.dictionarySupportsCorrection(
+                          originalValue: Double(ordinary.value), originalLength: original.convertTarget.count,
+                          correctedValue: Double(candidate.value), correctedLength: correctedText.convertTarget.count
+                      ) else {
+                    continue
+                }
+            }
+            candidate.composingCount = .inputCount(original.input.count)
+            candidate.isLearningTarget = false
+            return candidate
+        }
+        return nil
+    }
+
     public func requestTypoCorrectionPredictionCandidates() -> [PredictionCandidate] {
         guard Config.DebugTypoCorrection().value else {
             return []
@@ -963,19 +1153,33 @@ public final class SegmentsManager {
         guard self.withConverter({ $0.acceptPredictionCandidate(candidate, composingText: &self.composingText) }) else {
             return
         }
+        self.clearTypingCorrection()
         self.lastInputStyle = .direct
         self.lastOperation = .insert
         self.shouldShowCandidateWindow = !self.liveConversionEnabled
         self.updateRawCandidate()
+        self.requestResettingSelection()
+        self.acceptedPredictionText = candidate.text
     }
 
     @MainActor
     func acceptTypoCorrectionPredictionCandidate(_ prediction: PredictionCandidate) {
+        self.acceptedPredictionText = nil
+        self.clearTypingCorrection()
+        self.backspaceAdjustedPredictionCandidate = nil
+        self.backspaceTypoCorrectionLock = nil
         if prediction.deleteCount > 0 {
-            self.deleteBackwardFromCursorPosition(count: prediction.deleteCount)
+            self.deleteBackwardFromCursorPosition(count: prediction.deleteCount, skipUpdate: true)
         }
         if !prediction.appendText.isEmpty {
             self.insertAtCursorPosition(prediction.appendText, inputStyle: .direct)
+        } else {
+            self.shouldShowCandidateWindow = !self.liveConversionEnabled
+            self.updateRawCandidate()
+        }
+        self.requestResettingSelection()
+        if !self.composingText.isEmpty {
+            self.acceptedPredictionText = prediction.displayText
         }
     }
 
@@ -1097,7 +1301,9 @@ public final class SegmentsManager {
         case .none, .attachDiacritic:
             return MarkedText(text: [], selectionRange: .notFound)
         case .composing:
-            let text = if self.lastOperation == .delete {
+            let text = if let acceptedPredictionText = self.acceptedPredictionText {
+                acceptedPredictionText
+            } else if self.lastOperation == .delete {
                 // 削除のあとは常にひらがなを示す
                 self.composingText.convertTarget
             } else if self.liveConversionEnabled,
@@ -1167,5 +1373,319 @@ private extension ComposingText {
         var c = self
         c.prefixComplete(composingCount: composingCount)
         return c.isEmpty
+    }
+}
+
+// 通常入力の訂正は、既存の入力用 N-gram の確率で小さな編集候補を比較する。
+// 推論は共有 Converter のセッションや UI スレッドから分離する。
+actor TypingTypoRanker {
+    static let shared = TypingTypoRanker()
+
+    private var modelDirectory: URL?
+    private var model: EfficientNGram?
+    private var tokenizer: ZenzTokenizer?
+
+    func rank(target: String, leftContext: String, rawAlternatives: [String], modelDirectory: URL) -> [String] {
+        guard !Task.isCancelled else {
+            return []
+        }
+        if self.modelDirectory != modelDirectory || self.model == nil {
+            let tokenizer = ZenzTokenizer()
+            self.tokenizer = tokenizer
+            self.model = EfficientNGram(baseFilename: modelDirectory.appendingPathComponent("lm").path, n: 5, d: 0.75, tokenizer: tokenizer)
+            self.modelDirectory = modelDirectory
+        }
+        guard let model, let tokenizer else {
+            return []
+        }
+        var evaluator = TypingTypoModelEvaluator(model: model, tokenizer: tokenizer, leftContext: leftContext)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        // 入力が変化した場合は、古い候補を計算し続けない。
+        func shouldStop() -> Bool {
+            Task.isCancelled || clock.now >= deadline
+        }
+        return evaluator.rank(target: target, rawAlternatives: rawAlternatives, shouldStop: shouldStop)
+    }
+}
+
+private struct TypingTypoModelEvaluator {
+    let model: EfficientNGram
+    let tokenizer: ZenzTokenizer
+    let context: [Int]
+    let alphabet: [(Character, Int)]
+    private var probabilities: [[Int]: [Double]] = [:]
+    private var scores: [String: Double] = [:]
+
+    init(model: EfficientNGram, tokenizer: ZenzTokenizer, leftContext: String) {
+        self.model = model
+        self.tokenizer = tokenizer
+        // AZKKC の ZenzPromptBuilder.typoCorrectionPromptPrefix と同じ入力 LM 用の形式。
+        let prompt = leftContext.isEmpty ? "\u{EE00}" : "\u{EE02}" + leftContext + "\u{EE00}"
+        self.context = Array(tokenizer.encode(text: prompt).suffix(4))
+        self.alphabet = (0x30A1 ... 0x30FA).compactMap { value in
+            guard let scalar = UnicodeScalar(value) else {
+                return nil
+            }
+            let character = Character(scalar)
+            let ids = tokenizer.encode(text: String(character))
+            guard ids.count == 1, let id = ids.first else {
+                return nil
+            }
+            return (character, id)
+        }
+    }
+
+    private mutating func distribution(_ history: [Int]) -> [Double] {
+        let key = Array(history.suffix(4))
+        if let cached = probabilities[key] {
+            return cached
+        }
+        let values = model.bulkPredict(key).map { max($0, 1e-20) }
+        let sum = values.reduce(0, +)
+        let result = values.map { $0 / sum }
+        // キャッシュは入力ごとに破棄し、探索量・メモリを制限する。
+        if probabilities.count < 512 { probabilities[key] = result }
+        return result
+    }
+
+    private mutating func score(_ text: String) -> Double {
+        if let cached = scores[text] {
+            return cached
+        }
+        let ids = tokenizer.encode(text: text)
+        guard !ids.isEmpty else {
+            return -.infinity
+        }
+        var history = context
+        var total = 0.0
+        for id in ids {
+            let values = distribution(history)
+            guard values.indices.contains(id), values[id].isFinite else {
+                return -.infinity
+            }
+            total += log(max(values[id], 1e-12))
+            history = Array((history + [id]).suffix(4))
+        }
+        // 脱字の訂正と余分な打鍵の訂正を同じ長さ基準で評価する。
+        let value = total / Double(ids.count)
+        scores[text] = value
+        return value
+    }
+
+    private mutating func proposals(after prefix: String) -> [Character] {
+        let history = context + tokenizer.encode(text: prefix)
+        let values = distribution(history)
+        return alphabet.filter { values.indices.contains($0.1) }.sorted { lhs, rhs in
+            if values[lhs.1] == values[rhs.1] {
+                return lhs.0 < rhs.0
+            }
+            return values[lhs.1] > values[rhs.1]
+        }.prefix(5).map(\.0)
+    }
+
+    mutating func rank(target: String, rawAlternatives: [String], shouldStop: () -> Bool) -> [String] {
+        let original = target.toKatakana()
+        let baseline = score(original) * Double(original.count)
+        guard baseline.isFinite, !shouldStop() else {
+            return []
+        }
+        var evaluated = Evaluated()
+        let rawEvidence = Set(rawAlternatives.map { $0.toKatakana() })
+        // 既知の正解語は一切使用しない。読み上での挿入・削除・置換・転置と、
+        // 実際のローマ字入力を変形した候補を同じ言語モデルで評価する。
+        var first = TypingTypoEdits.variants(of: original) { prefix in
+            self.proposals(after: prefix)
+        }
+        for alternative in rawAlternatives {
+            let reading = alternative.toKatakana()
+            first[reading] = min(first[reading] ?? 2.0, 2.0)
+        }
+        self.evaluate(first, reference: (reading: original, score: baseline), rawEvidence: rawEvidence, evaluated: &evaluated, shouldStop: shouldStop)
+        // 1編集で十分な改善が得られないときだけ、有望な読みを最大2件再探索する。
+        let seeds = evaluated.scores.sorted(by: Self.higherScore).prefix(2)
+        if (seeds.first?.value ?? -.infinity) < 3.0 {
+            for seed in seeds {
+                if shouldStop() {
+                    break
+                }
+                guard let seedCost = evaluated.costs[seed.key] else {
+                    continue
+                }
+                let variants = TypingTypoEdits.variants(of: seed.key) { prefix in
+                    self.proposals(after: prefix)
+                }.mapValues { $0 + seedCost }
+                self.evaluate(variants, reference: (reading: original, score: baseline), rawEvidence: rawEvidence, evaluated: &evaluated, shouldStop: shouldStop)
+            }
+        }
+        if Task.isCancelled {
+            return []
+        }
+        // 内部では辞書比較用に少数を残すが、通常候補へ追加するのは最大1件。
+        return evaluated.scores.filter { item in
+            TypingTypoEdits.acceptsReading(
+                original: original, proposed: item.key, improvement: item.value,
+                originalMean: baseline / Double(original.count), rawEvidence: rawEvidence.contains(item.key)
+            )
+        }.sorted(by: Self.higherScore).prefix(3).map { $0.key.toHiragana() }
+    }
+
+    private static func higherScore(_ lhs: (key: String, value: Double), _ rhs: (key: String, value: Double)) -> Bool {
+        if lhs.value == rhs.value {
+            return lhs.key < rhs.key
+        }
+        return lhs.value > rhs.value
+    }
+
+    private struct Evaluated {
+        var scores: [String: Double] = [:]
+        var costs: [String: Double] = [:]
+    }
+
+    private mutating func evaluate(
+        _ variants: [String: Double], reference: (reading: String, score: Double),
+        rawEvidence: Set<String>, evaluated: inout Evaluated, shouldStop: () -> Bool
+    ) {
+        let (original, baseline) = reference
+        let ordered = variants.sorted { lhs, rhs in
+            if lhs.value == rhs.value {
+                return lhs.key < rhs.key
+            }
+            return lhs.value < rhs.value
+        }
+        for (reading, cost) in ordered {
+            if shouldStop() {
+                break
+            }
+            guard TypingTypoEdits.isPlausibleReading(original: original, proposed: reading, rawEvidence: rawEvidence.contains(reading)) else {
+                continue
+            }
+            if let existing = evaluated.costs[reading], existing <= cost {
+                continue
+            }
+            evaluated.scores[reading] = score(reading) * Double(original.count) - cost - baseline
+            evaluated.costs[reading] = cost
+        }
+    }
+}
+
+// 純粋な編集候補生成。単語やテストケースに依存する規則は持たない。
+enum TypingTypoEdits {
+    static func isKanaReading(_ text: String) -> Bool {
+        !text.isEmpty && text.unicodeScalars.allSatisfy {
+            (0x3041 ... 0x3096).contains($0.value) || (0x30A1 ... 0x30FA).contains($0.value) || $0.value == 0x30FC
+        }
+    }
+
+    /// 先頭・末尾への単なる補完を訂正として扱わない。複数編集にはより強い根拠が必要。
+    static func isPlausibleReading(original: String, proposed: String, rawEvidence: Bool) -> Bool {
+        guard proposed != original, isKanaReading(proposed), abs(proposed.count - original.count) <= 2 else {
+            return false
+        }
+        if proposed.count > original.count && (proposed.hasPrefix(original) || proposed.hasSuffix(original)) {
+            return false
+        }
+        return rawEvidence || editDistance(original, proposed) <= 2
+    }
+
+    static func acceptsReading(original: String, proposed: String, improvement: Double, originalMean: Double, rawEvidence: Bool) -> Bool {
+        guard isPlausibleReading(original: original, proposed: proposed, rawEvidence: rawEvidence),
+              improvement.isFinite, originalMean.isFinite else {
+            return false
+        }
+        let distance = editDistance(original, proposed)
+        // 実際の打鍵の近さを優先する。元の読みが自然なら、さらに高い改善幅を要求する。
+        let minimum = rawEvidence || distance == 1 ? 2.5 : 4.5
+        let confidencePenalty = originalMean >= -3.0 ? 2.0 : 0.0
+        // 短い語の1文字変更でもローマ字では複数打鍵の変更になり得る。
+        // 実打鍵の裏付けがない短い入力は、より慎重に扱う。
+        let shortInputPenalty = original.count <= 4 && !rawEvidence ? 2.5 : 0.0
+        return improvement >= minimum + confidencePenalty + shortInputPenalty
+    }
+
+    static func dictionarySupportsCorrection(originalValue: Double, originalLength: Int, correctedValue: Double, correctedLength: Int) -> Bool {
+        guard originalLength > 0, correctedLength > 0, originalValue.isFinite, correctedValue.isFinite else {
+            return false
+        }
+        // 長さの差を補正した同一辞書エンジンの評価値で、改善がない案を除く。
+        return correctedValue / Double(correctedLength) >= originalValue / Double(originalLength) + 0.25
+    }
+
+    /// 隣接文字の転置を1編集とする距離。入力長は呼び出し側で制限済み。
+    static func editDistance(_ lhs: String, _ rhs: String) -> Int {
+        let left = Array(lhs)
+        let right = Array(rhs)
+        var previousPrevious = Array(0 ... right.count)
+        var previous = previousPrevious
+        for i in left.indices {
+            var current = [i + 1] + Array(repeating: 0, count: right.count)
+            for j in right.indices {
+                let substitution = previous[j] + (left[i] == right[j] ? 0 : 1)
+                current[j + 1] = min(previous[j + 1] + 1, current[j] + 1, substitution)
+                if i > 0, j > 0, left[i] == right[j - 1], left[i - 1] == right[j] {
+                    current[j + 1] = min(current[j + 1], previousPrevious[j - 1] + 1)
+                }
+            }
+            previousPrevious = previous
+            previous = current
+        }
+        return previous[right.count]
+    }
+
+    static func variants(of text: String, next: (String) -> [Character]) -> [String: Double] {
+        let chars = Array(text)
+        var result: [String: Double] = [:]
+        func add(_ candidate: [Character], cost: Double) {
+            let reading = String(candidate)
+            if reading != text, !reading.isEmpty { result[reading] = min(result[reading] ?? cost, cost) }
+        }
+        for index in 0 ... chars.count {
+            let prefix = Array(chars.prefix(index))
+            let suffix = Array(chars.dropFirst(index))
+            if index < chars.count {
+                add(prefix + suffix.dropFirst(), cost: 2.5)
+            }
+            if index + 1 < chars.count {
+                add(prefix + [chars[index + 1], chars[index]] + chars.dropFirst(index + 2), cost: 1.5)
+            }
+            for (rank, character) in next(String(prefix)).enumerated() {
+                let cost = 2.0 + Double(rank) * 0.1
+                add(prefix + [character] + suffix, cost: cost)
+                if index < chars.count {
+                    add(prefix + [character] + suffix.dropFirst(), cost: cost)
+                }
+            }
+        }
+        return result
+    }
+
+    @MainActor
+    static func rawReadings(_ keys: String, inputStyle: InputStyle) -> [String] {
+        let readings = self.rawVariants(keys).map { alternative in
+            var text = ComposingText()
+            text.insertAtCursorPosition(alternative, inputStyle: inputStyle)
+            return text.convertTarget
+        }
+        return Set(readings.filter { self.isKanaReading($0) }).sorted()
+    }
+
+    static func rawVariants(_ keys: String) -> [String] {
+        let chars = Array(keys)
+        guard (3 ... 32).contains(chars.count), keys.unicodeScalars.allSatisfy({ (97 ... 122).contains($0.value) }) else {
+            return []
+        }
+        var result: Set<String> = []
+        for index in chars.indices {
+            let prefix = Array(chars.prefix(index))
+            let suffix = Array(chars.dropFirst(index))
+            result.insert(String(prefix + suffix.dropFirst()))
+            // 同じキーの連続打鍵が1回欠落した場合も検討する。
+            result.insert(String(prefix + [chars[index]] + suffix))
+            if index + 1 < chars.count {
+                result.insert(String(prefix + [chars[index + 1], chars[index]] + chars.dropFirst(index + 2)))
+            }
+        }
+        result.remove(keys)
+        return result.sorted()
     }
 }
