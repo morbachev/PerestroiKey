@@ -178,3 +178,54 @@ struct TemporaryEnglishInputTests {
         #expect(ordinaryText == "A")
     }
 }
+
+@Suite("Function key character type conversion")
+struct CharacterTypeKeyTests {
+    @Test(arguments: [InputState.composing, .previewing, .selecting], [true, false])
+    func physicalFunctionKeysStayMarked(state: InputState, liveConversion: Bool) {
+        let bindings: [(UInt16, UserAction.Function)] = [(97, .six), (98, .seven), (100, .eight), (101, .nine), (109, .ten)]
+        for (keyCode, function) in bindings {
+            let event = KeyEventCore(modifierFlags: [], characters: nil, charactersIgnoringModifiers: nil, keyCode: keyCode)
+            let userAction = UserAction.getUserAction(eventCore: event, inputLanguage: .japanese)
+            let (action, callback) = state.event(
+                eventCore: event, userAction: userAction, inputLanguage: .japanese,
+                liveConversionEnabled: liveConversion, enableDebugWindow: false, enableSuggestion: false
+            )
+            guard case .previewCharacterType(let actual) = action, case .transition(let next) = callback else {
+                Issue.record("F-key must preview, not submit")
+                return
+            }
+            #expect(actual == function)
+            #expect(next == (state == .selecting ? .selecting : .composing))
+        }
+    }
+
+    @Test func escapeRestoresCompositionAndEnterCommits() {
+        let event = KeyEventCore(modifierFlags: [], characters: nil, charactersIgnoringModifiers: nil, keyCode: 53)
+        let (escape, escapeCallback) = InputState.composing.event(
+            eventCore: event, userAction: .escape, inputLanguage: .japanese,
+            liveConversionEnabled: false, enableDebugWindow: false, enableSuggestion: false, characterTypeConversionActive: true
+        )
+        guard case .hideCandidateWindow = escape, case .transition(.composing) = escapeCallback else {
+            Issue.record("Escape must restore original composition")
+            return
+        }
+        let (enter, enterCallback) = InputState.composing.event(
+            eventCore: event, userAction: .enter, inputLanguage: .japanese,
+            liveConversionEnabled: false, enableDebugWindow: false, enableSuggestion: false, characterTypeConversionActive: true
+        )
+        guard case .commitMarkedText = enter, case .transition(.none) = enterCallback else {
+            Issue.record("Enter must commit the preview")
+            return
+        }
+        let (number, numberCallback) = InputState.selecting.event(
+            eventCore: event, userAction: .number(.one), inputLanguage: .japanese,
+            liveConversionEnabled: false, enableDebugWindow: false, enableSuggestion: false, characterTypeConversionActive: true
+        )
+        guard case .commitMarkedTextAndAppendPieceToMarkedText(let pieces) = number, case .transition(.composing) = numberCallback else {
+            Issue.record("Hidden candidate list must not consume number keys")
+            return
+        }
+        #expect(pieces.inputString() == "1")
+    }
+}

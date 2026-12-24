@@ -39,11 +39,9 @@ public enum ClientAction {
     /// 学習のリセット
     case forgetMemory
 
-    // Fnキーでの変換
-    case submitKatakanaCandidate
-    case submitHiraganaCandidate
-    case submitHankakuKatakanaCandidate
-    case submitFullWidthRomanCandidate
+    // F6〜F10は表記を変更するだけで、未確定入力を保持する。
+    case previewCharacterType(UserAction.Function)
+    // 英数キーのダブルタップによる従来の即時確定用。
     case submitHalfWidthRomanCandidate
 
     // PredictiveSuggestion

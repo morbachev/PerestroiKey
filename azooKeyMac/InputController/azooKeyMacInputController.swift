@@ -317,7 +317,14 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
            InputState.startsTemporaryEnglishMode(eventCore: eventCore) {
             self.switchInputLanguage(.english, client: client, temporary: true)
         }
-        let userAction = UserAction.getUserAction(eventCore: eventCore, inputLanguage: inputLanguage)
+        var userAction = UserAction.getUserAction(eventCore: eventCore, inputLanguage: inputLanguage)
+        if self.inputLanguage == .japanese {
+            userAction = self.segmentsManager.resolveContextualPeriod(
+                userAction, eventCore: eventCore, inputState: self.inputState,
+                inputStyle: self.inputStyle,
+                precedingCommittedCharacter: self.characterBeforeInsertion(in: client)
+            )
+        }
 
         // 英数キー（keyCode 102）の処理
         if event.keyCode == 102 {
@@ -386,9 +393,24 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             liveConversionEnabled: Config.LiveConversion().value,
             enableDebugWindow: Config.DebugWindow().value,
             enableSuggestion: aiBackendEnabled,
-            temporaryEnglishMode: self.temporaryEnglishMode
+            temporaryEnglishMode: self.temporaryEnglishMode,
+            characterTypeConversionActive: self.segmentsManager.hasCharacterTypeConversion
         )
         return handleClientAction(clientAction, clientActionCallback: clientActionCallback, client: client)
+    }
+
+    /// 未確定文字がないときのピリオド判定だけに使用する。取得できないアプリでは通常の句点に戻る。
+    private func characterBeforeInsertion(in client: IMKTextInput) -> Character? {
+        let location = client.selectedRange().location
+        guard location != NSNotFound, location > 0 else {
+            return nil
+        }
+        var actualRange = NSRange()
+        guard let text = client.string(from: NSRange(location: location - 1, length: 1), actualRange: &actualRange),
+              text.utf16.count == 1 else {
+            return nil
+        }
+        return text.last
     }
 
     private var inputStyle: InputStyle {
@@ -489,22 +511,8 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             self.segmentsManager.requestSelectingRow(self.candidatesViewController.getNumberCandidate(num: num))
             self.submitSelectedCandidate()
             self.segmentsManager.requestResettingSelection()
-        case .submitHiraganaCandidate:
-            self.submitCandidate(self.segmentsManager.getModifiedRubyCandidate(inputState: self.inputState) {
-                $0.toHiragana()
-            })
-        case .submitKatakanaCandidate:
-            self.submitCandidate(self.segmentsManager.getModifiedRubyCandidate(inputState: self.inputState) {
-                $0.toKatakana()
-            })
-        case .submitHankakuKatakanaCandidate:
-            self.submitCandidate(self.segmentsManager.getModifiedRubyCandidate(inputState: self.inputState) {
-                $0.toKatakana().applyingTransform(.fullwidthToHalfwidth, reverse: false)!
-            })
-        case .submitFullWidthRomanCandidate:
-            self.submitCandidate(self.segmentsManager.getModifiedRomanCandidate(inputState: self.inputState) {
-                $0.applyingTransform(.fullwidthToHalfwidth, reverse: true)!
-            })
+        case .previewCharacterType(let function):
+            self.segmentsManager.previewCharacterType(function, inputState: self.inputState)
         case .submitHalfWidthRomanCandidate:
             self.submitCandidate(self.segmentsManager.getModifiedRomanCandidate(inputState: self.inputState) {
                 $0.applyingTransform(.fullwidthToHalfwidth, reverse: false)!
@@ -736,7 +744,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
     }
 
     func refreshPredictionWindow() {
-        guard self.inputState == .composing, !self.temporaryEnglishMode else {
+        guard self.inputState == .composing, !self.temporaryEnglishMode, !self.segmentsManager.hasCharacterTypeConversion else {
             self.hidePredictionWindow()
             return
         }
@@ -940,6 +948,10 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
 extension azooKeyMacInputController: CandidatesViewControllerDelegate {
     func candidateSubmitted() {
         Task { @MainActor in
+            // 非表示にした候補ウィンドウから遅れて届く操作で文字種プレビューを確定しない。
+            guard !self.segmentsManager.hasCharacterTypeConversion else {
+                return
+            }
             self.cancelTypingCorrection()
             self.submitSelectedCandidate()
             self.inputState = self.segmentsManager.isEmpty ? .none : .previewing
@@ -951,6 +963,10 @@ extension azooKeyMacInputController: CandidatesViewControllerDelegate {
 
     func candidateSelectionChanged(_ row: Int) {
         Task { @MainActor in
+            // 非表示にした候補ウィンドウから遅れて届く操作で文字種プレビューを確定しない。
+            guard !self.segmentsManager.hasCharacterTypeConversion else {
+                return
+            }
             self.segmentsManager.requestSelectingRow(row)
             self.inputState = .selecting
             self.refreshMarkedText()

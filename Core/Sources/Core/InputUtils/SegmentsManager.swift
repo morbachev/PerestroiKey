@@ -69,6 +69,19 @@ public final class SegmentsManager {
     // Tabで受理した表記または確定直後の句読点。次の入力まで未確定として保持する。
     private var heldCompositionText: String?
 
+    // 表示用の候補だけを切り替え、元のキー列や読みは確定まで保持する。
+    private struct CharacterTypeConversion {
+        let function: UserAction.Function
+        let cycle: Int
+        let candidate: Candidate
+    }
+
+    private var characterTypeConversion: CharacterTypeConversion?
+
+    public var hasCharacterTypeConversion: Bool {
+        self.characterTypeConversion != nil
+    }
+
     // 変換中も全文を未確定のまま保持する。文節移動でクライアントに確定しない。
     private struct SentenceClause {
         var length: Int
@@ -333,6 +346,7 @@ public final class SegmentsManager {
     /// 変換キーを押したタイミングで入力の区切りを示す
     @MainActor
     public func insertCompositionSeparator(inputStyle: InputStyle, skipUpdate: Bool = false) {
+        self.characterTypeConversion = nil
         self.heldCompositionText = nil
         guard self.composingText.input.last?.piece != .compositionSeparator else {
             // すでに末尾がcompositionSeparatorの場合は何もしない
@@ -472,7 +486,7 @@ public final class SegmentsManager {
 
     @MainActor
     public func forgetMemory() {
-        if let selectedCandidate {
+        if !self.hasCharacterTypeConversion, let selectedCandidate {
             self.withConverter { $0.forgetMemory(selectedCandidate) }
             self.appendDebugMessage("\(#function): forget \(selectedCandidate.data.map {$0.word})")
         }
@@ -898,6 +912,9 @@ public final class SegmentsManager {
     }
 
     private func currentSentenceCandidate(in sentence: SentenceConversion) -> Candidate {
+        if let conversion = self.characterTypeConversion {
+            return conversion.candidate
+        }
         if let candidates = self.candidates, !candidates.isEmpty {
             let index = min(max(0, self.selectionIndex ?? 0), candidates.count - 1)
             return candidates[index]
@@ -912,7 +929,12 @@ public final class SegmentsManager {
         }
         sentence.clauses[sentence.focus].selected = candidate
         if !sentence.clauses[sentence.focus].choices.contains(candidate) {
-            sentence.clauses[sentence.focus].choices.insert(candidate, at: 0)
+            if self.hasCharacterTypeConversion {
+                // 通常候補の順序を変えずに、移動後も選んだ表記を復元できるようにする。
+                sentence.clauses[sentence.focus].choices.append(candidate)
+            } else {
+                sentence.clauses[sentence.focus].choices.insert(candidate, at: 0)
+            }
         }
         return true
     }
@@ -926,6 +948,7 @@ public final class SegmentsManager {
         guard next != sentence.focus, self.saveSentenceSelection(&sentence) else {
             return
         }
+        self.characterTypeConversion = nil
         sentence.focus = next
         if !sentence.clauses[next].loaded {
             let start = sentence.clauses.prefix(next).reduce(0) { $0 + $1.length }
@@ -952,6 +975,7 @@ public final class SegmentsManager {
         guard length != sentence.clauses[sentence.focus].length else {
             return
         }
+        self.characterTypeConversion = nil
         self.clearTypingCorrection()
         sentence.residualCorrection = nil
         self.didExperienceSegmentEdition = true
@@ -974,6 +998,7 @@ public final class SegmentsManager {
     }
 
     public func cancelSentenceConversion() {
+        self.characterTypeConversion = nil
         if self.sentenceConversion != nil {
             self.sentenceConversion = nil
             self.didExperienceSegmentEdition = false
@@ -1042,12 +1067,18 @@ public final class SegmentsManager {
 
     @MainActor
     public func requestSelectingNextCandidate() {
+        if self.resumeCandidateSelectionAfterCharacterType() {
+            return
+        }
         self.isFixingAdditionalCandidateTop = false
         self.selectionIndex = (self.selectionIndex ?? -1) + 1
     }
 
     @MainActor
     public func requestSelectingPrevCandidate() {
+        if self.resumeCandidateSelectionAfterCharacterType() {
+            return
+        }
         let selectionIndex = self.selectionIndex ?? 0
 
         if self.isFixingAdditionalCandidateTop && self.isShowingAdditionalCandidates {
@@ -1078,6 +1109,9 @@ public final class SegmentsManager {
 
     @MainActor
     public func requestSelectingAdditionalCandidates() {
+        if self.resumeCandidateSelectionAfterCharacterType() {
+            return
+        }
         self.showAdditionalCandidatesIfNeeded()
         guard self.isShowingAdditionalCandidates else {
             return
@@ -1088,6 +1122,7 @@ public final class SegmentsManager {
     }
 
     public func requestSelectingRow(_ index: Int) {
+        self.characterTypeConversion = nil
         if self.isFixingAdditionalCandidateTop, index != 0 {
             self.isFixingAdditionalCandidateTop = false
         }
@@ -1109,6 +1144,9 @@ public final class SegmentsManager {
     }
 
     public var selectedCandidate: Candidate? {
+        if let conversion = self.characterTypeConversion {
+            return conversion.candidate
+        }
         if let selectionIndex, let candidates, candidates.indices.contains(selectionIndex) {
             return candidates[selectionIndex]
         }
@@ -1116,6 +1154,9 @@ public final class SegmentsManager {
     }
 
     public func getCurrentCandidateWindow(inputState: InputState) -> CandidateWindow {
+        if self.hasCharacterTypeConversion {
+            return .hidden
+        }
         switch inputState {
         case .none, .replaceSuggestion, .attachDiacritic, .unicodeInput:
             return .hidden
@@ -1172,6 +1213,72 @@ public final class SegmentsManager {
         var isEmpty: Bool {
             self.text.isEmpty
         }
+    }
+
+    @MainActor
+    // swiftlint:disable:next cyclomatic_complexity
+    public func previewCharacterType(_ function: UserAction.Function, inputState: InputState) {
+        guard !self.composingText.isEmpty else {
+            return
+        }
+        let target: ComposingText
+        if inputState == .selecting, let sentence = self.sentenceConversion {
+            let start = sentence.clauses.prefix(sentence.focus).reduce(0) { $0 + $1.length }
+            target = self.sentenceInput(start: start, length: sentence.clauses[sentence.focus].length)
+        } else {
+            // プレビュー中は全文を対象とする。古い文節選択は引き継がない。
+            if self.sentenceConversion != nil {
+                self.cancelSentenceConversion()
+            }
+            target = self.composingText
+        }
+
+        let cycle = if let previous = self.characterTypeConversion, previous.function == function {
+            (previous.cycle + 1) % 3
+        } else {
+            0
+        }
+        // 末尾の n などを読みへ確定する処理も、元のキー列には触れずコピー上で行う。
+        var finalized = target
+        if finalized.input.last?.piece != .compositionSeparator {
+            finalized.insertAtCursorPosition([.init(piece: .compositionSeparator, inputStyle: self.lastInputStyle)])
+        }
+        let reading = finalized.convertTarget
+        let raw = target.input.map(\.piece).inputString(preferIntention: false)
+        let text: String
+        switch function {
+        case .six:
+            text = reading.toHiragana()
+        case .seven:
+            text = reading.toKatakana()
+        case .eight:
+            let kana = reading.toKatakana()
+            text = kana.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? kana
+        case .nine, .ten:
+            let roman = switch cycle {
+            case 1: raw.uppercased()
+            case 2: raw.prefix(1).uppercased() + raw.dropFirst().lowercased()
+            default: raw.lowercased()
+            }
+            text = roman.applyingTransform(.fullwidthToHalfwidth, reverse: function == .nine) ?? roman
+        }
+        let candidate = Candidate(
+            text: text, value: 0, composingCount: .inputCount(target.input.count),
+            lastMid: 0, data: [], isLearningTarget: false
+        )
+        self.clearTypingCorrection()
+        self.resetAdditionalCandidates()
+        self.characterTypeConversion = .init(function: function, cycle: cycle, candidate: candidate)
+    }
+
+    private func resumeCandidateSelectionAfterCharacterType() -> Bool {
+        guard self.hasCharacterTypeConversion else {
+            return false
+        }
+        self.characterTypeConversion = nil
+        self.shouldShowCandidateWindow = true
+        self.selectionIndex = 0
+        return true
     }
 
     @MainActor
@@ -1277,6 +1384,79 @@ public final class SegmentsManager {
         self.isFixingAdditionalCandidateTop = false
     }
 
+    /// 英数字の直後の通常のピリオドキーは半角ピリオドとして入力する。
+    /// 入力表の特殊なキー列と、Optionなどの明示的な句読点操作は変更しない。
+    @MainActor
+    public func resolveContextualPeriod(
+        _ action: UserAction, eventCore: KeyEventCore, inputState: InputState,
+        inputStyle: @autoclosure () -> InputStyle,
+        precedingCommittedCharacter: @autoclosure () -> Character?
+    ) -> UserAction {
+        guard eventCore.modifierFlags.isEmpty, eventCore.characters == ".",
+              case .input(let pieces) = action,
+              pieces.count == 1, ["。", "．"].contains(pieces.inputString()) else {
+            return action
+        }
+        let preceding: Character?
+        switch inputState {
+        case .none where self.isEmpty, .composing where self.isEmpty:
+            preceding = precedingCommittedCharacter()
+        case .composing:
+            preceding = self.periodPrecedingCompositionCharacter(pieces: pieces, inputStyle: inputStyle)
+        case .selecting, .previewing:
+            preceding = self.getCurrentMarkedText(inputState: inputState).map(\.content).joined().last
+        default:
+            return action
+        }
+        return Self.isPeriodAlphanumeric(preceding) ? .input([.character(".")]) : action
+    }
+
+    private func periodPrecedingCompositionCharacter(pieces: [InputPiece], inputStyle: () -> InputStyle) -> Character? {
+        guard self.composingText.isAtEndIndex else {
+            return nil
+        }
+        if let conversion = self.characterTypeConversion {
+            return conversion.candidate.text.last
+        }
+        if let held = self.heldCompositionText {
+            return held.last
+        }
+        // 「nihon」の末尾の n は未確定の「ん」。英字として誤判定しない。
+        guard Self.isPeriodAlphanumeric(self.convertTarget.last) else {
+            return nil
+        }
+        let style = inputStyle()
+        guard let punctuation = Self.continuationPunctuation(pieces: pieces, inputStyle: style) else {
+            return nil
+        }
+        var finalized = self.composingText
+        finalized.insertAtCursorPosition([.init(piece: .compositionSeparator, inputStyle: style)])
+        guard Self.isPeriodAlphanumeric(finalized.convertTarget.last) else {
+            return nil
+        }
+        var probe = self.composingText
+        probe.insertAtCursorPosition(pieces.map { .init(piece: $0, inputStyle: style) })
+        guard probe.convertTarget == finalized.convertTarget + punctuation else {
+            return nil
+        }
+        // 半角ピリオドでも入力表の別の記号に変化しないことを確認する。
+        var literal = self.composingText
+        literal.insertAtCursorPosition([.init(piece: .character("."), inputStyle: style)])
+        return literal.convertTarget == finalized.convertTarget + "." ? finalized.convertTarget.last : nil
+    }
+
+    private static func isPeriodAlphanumeric(_ character: Character?) -> Bool {
+        guard let character, character.unicodeScalars.count == 1, let scalar = character.unicodeScalars.first else {
+            return false
+        }
+        switch scalar.value {
+        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0xFF10...0xFF19, 0xFF21...0xFF3A, 0xFF41...0xFF5A:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// 次の入力を開始する前に、選択済みの表記を確定する。
     /// 句読点では未変換の文も確定するが、入力表の特殊なキー列は従来通り扱う。
     @MainActor
@@ -1287,7 +1467,7 @@ public final class SegmentsManager {
             return nil
         }
         let punctuation = Self.continuationPunctuation(pieces: pieces, inputStyle: inputStyle)
-        if inputState == .selecting || inputState == .previewing || (inputState == .composing && self.heldCompositionText != nil) {
+        if inputState == .selecting || inputState == .previewing || (inputState == .composing && (self.heldCompositionText != nil || self.hasCharacterTypeConversion)) {
             let text = self.commitMarkedText(inputState: inputState)
             return self.holdContinuationPunctuation(punctuation, after: text, commit: commit)
         }
@@ -1336,6 +1516,11 @@ public final class SegmentsManager {
         if inputState == .selecting, let text = self.commitSentenceSelection() {
             return text
         }
+        if let conversion = self.characterTypeConversion {
+            let text = conversion.candidate.text
+            self.stopComposition()
+            return text
+        }
         let markedText = self.getCurrentMarkedText(inputState: inputState)
         let text = markedText.reduce(into: "") {$0.append(contentsOf: $1.content)}
         if let candidate = self.candidates?.first(where: {$0.text == text}) {
@@ -1363,7 +1548,7 @@ public final class SegmentsManager {
     }
 
     public var canRequestTypingCorrection: Bool {
-        guard self.heldCompositionText == nil,
+        guard self.heldCompositionText == nil, !self.hasCharacterTypeConversion,
               Config.DebugTypoCorrection().value, self.lastOperation == .insert,
               self.composingText.isAtEndIndex, !self.didExperienceSegmentEdition,
               (3 ... 32).contains(self.convertTarget.count) else {
@@ -1724,6 +1909,10 @@ public final class SegmentsManager {
         case .none, .attachDiacritic:
             return MarkedText(text: [], selectionRange: .notFound)
         case .composing:
+            if let conversion = self.characterTypeConversion {
+                let text = conversion.candidate.text
+                return MarkedText(text: [.init(content: text, focus: .unfocused)], selectionRange: NSRange(location: text.utf16.count, length: 0))
+            }
             if let heldCompositionText = self.heldCompositionText,
                ["、", "。", "，", "．"].contains(heldCompositionText) {
                 return MarkedText(text: [.init(content: heldCompositionText, focus: .unfocused)], selectionRange: NSRange(location: heldCompositionText.utf16.count, length: 0))
@@ -1768,6 +1957,10 @@ public final class SegmentsManager {
                 }
                 let end = parts.prefix(sentence.focus + 1).reduce(0) { $0 + $1.content.utf16.count }
                 return MarkedText(text: parts, selectionRange: NSRange(location: end, length: 0))
+            }
+            if let conversion = self.characterTypeConversion {
+                let text = conversion.candidate.text
+                return MarkedText(text: [.init(content: text, focus: .focused)], selectionRange: NSRange(location: text.utf16.count, length: 0))
             }
             if let candidates, !candidates.isEmpty {
                 self.selectionIndex = min(self.selectionIndex ?? 0, candidates.count - 1)

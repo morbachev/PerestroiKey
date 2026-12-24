@@ -247,6 +247,97 @@ import Testing
 }
 
 @MainActor
+@Test(arguments: ["6.8", "1.2.3", "192.168.0.1", "ばーじょん6.8"]) func numericPeriodsRemainInOneComposition(reading: String) throws {
+    let manager = SegmentsManager(
+        kanaKanjiConverter: .withDefaultDictionary(),
+        applicationDirectoryURL: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true),
+        containerURL: nil,
+        context: .init(useZenzai: false)
+    )
+    let style: InputStyle = .mapped(id: .defaultRomanToKana)
+    let numberKeys: [Character: UInt16] = ["0": 29, "1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26, "8": 28, "9": 25]
+    var state = InputState.none
+    var hostText = ""
+    var typed = ""
+
+    func unexpectedContextRead() -> Character? {
+        Issue.record("Do not read host context while typing a number")
+        return nil
+    }
+    for character in reading {
+        let key = String(character)
+        let event = KeyEventCore(modifierFlags: [], characters: key, charactersIgnoringModifiers: key, keyCode: numberKeys[character] ?? (character == "." ? 47 : 0))
+        let action = manager.resolveContextualPeriod(
+            UserAction.getUserAction(eventCore: event, inputLanguage: .japanese),
+            eventCore: event, inputState: state, inputStyle: style, precedingCommittedCharacter: unexpectedContextRead()
+        )
+        let (route, _) = state.event(eventCore: event, userAction: action, inputLanguage: .japanese, liveConversionEnabled: true, enableDebugWindow: false, enableSuggestion: false)
+        guard case .appendPieceToMarkedText(let pieces) = route else {
+            Issue.record("Expected continuous composition for \(character)")
+            return
+        }
+        #expect(manager.commitBeforeContinuingInput(inputState: state, pieces: pieces, inputStyle: style, commit: { hostText += $0 }) == nil)
+        manager.insertAtCursorPosition(pieces: pieces, inputStyle: style)
+        state = .composing
+        typed.append(character)
+        #expect(manager.convertTarget == typed)
+        #expect(hostText.isEmpty)
+    }
+    #expect(manager.getModifiedRomanCandidate { $0 }.text == reading)
+    let space = KeyEventCore(modifierFlags: [], characters: " ", charactersIgnoringModifiers: " ", keyCode: 49)
+    let (route, callback) = state.event(eventCore: space, userAction: .space(prefersFullWidthWhenInput: true), inputLanguage: .japanese, liveConversionEnabled: true, enableDebugWindow: false, enableSuggestion: false)
+    guard case .enterCandidateSelectionMode = route, case .transition(.selecting) = callback else {
+        Issue.record("Space must convert the complete composition")
+        return
+    }
+    manager.beginCandidateSelection(inputStyle: style)
+    #expect(manager.convertTarget == reading)
+    let marked = manager.getCurrentMarkedText(inputState: .selecting).map(\.content).joined()
+    #expect(marked.count > 1)
+    #expect(manager.commitMarkedText(inputState: .selecting) == marked)
+    #expect(manager.isEmpty)
+}
+
+@MainActor
+@Test func contextualPeriodPreservesJapaneseAndExplicitPunctuation() {
+    let manager = SegmentsManager(
+        kanaKanjiConverter: .withDefaultDictionary(),
+        applicationDirectoryURL: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true),
+        containerURL: nil,
+        context: .init(useZenzai: false)
+    )
+    let style: InputStyle = .mapped(id: .defaultRomanToKana)
+    let period = KeyEventCore(modifierFlags: [], characters: ".", charactersIgnoringModifiers: ".", keyCode: 47)
+    func resolve(_ event: KeyEventCore, state: InputState, preceding: Character? = nil, language: InputLanguage = .japanese) -> [InputPiece] {
+        let action = manager.resolveContextualPeriod(
+            UserAction.getUserAction(eventCore: event, inputLanguage: language),
+            eventCore: event, inputState: state, inputStyle: style, precedingCommittedCharacter: preceding
+        )
+        guard case .input(let pieces) = action else {
+            Issue.record("Expected punctuation input")
+            return []
+        }
+        return pieces
+    }
+    #expect(["。", "．"].contains(resolve(period, state: .none).inputString()))
+    for character in ["6", "A", "ｚ", "８"] as [Character] {
+        #expect(resolve(period, state: .none, preceding: character) == [.character(".")])
+    }
+    for character in ["日", "ん", " ", "、"] as [Character] {
+        #expect(["。", "．"].contains(resolve(period, state: .none, preceding: character).inputString()))
+    }
+    manager.insertAtCursorPosition("nihon", inputStyle: style)
+    #expect(["。", "．"].contains(resolve(period, state: .composing, preceding: "6").inputString()))
+    manager.stopComposition()
+    manager.insertAtCursorPosition("6", inputStyle: style)
+    #expect(resolve(period, state: .composing) == [.character(".")])
+    // Option+ピリオドは英数字の直後でも従来の反転句読点にする。
+    let option = KeyEventCore(modifierFlags: [.option], characters: "≥", charactersIgnoringModifiers: ".", keyCode: 47)
+    #expect(["。", "．"].contains(resolve(option, state: .composing).inputString()))
+    #expect(resolve(period, state: .composing, language: .english) == [.character(".")])
+}
+
+@MainActor
 @Test func sentenceResizeAndCancellationKeepTheOriginalReading() throws {
     let manager = SegmentsManager(
         kanaKanjiConverter: .withDefaultDictionary(),
@@ -350,4 +441,104 @@ import Testing
     #expect(manager.convertTarget == "、")
     #expect(manager.commitMarkedText(inputState: .composing) == "、")
     #expect(manager.isEmpty)
+}
+
+@MainActor
+@Test(arguments: [InputState.composing, .previewing])
+func characterTypeConversionKeepsOriginalKeys(initialState: InputState) throws {
+    let manager = SegmentsManager(
+        kanaKanjiConverter: .withDefaultDictionary(),
+        applicationDirectoryURL: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true),
+        containerURL: nil,
+        context: .init(useZenzai: false)
+    )
+    let style: InputStyle = .mapped(id: .defaultRomanToKana)
+    manager.insertAtCursorPosition("sakura", inputStyle: style, skipUpdate: true)
+    let steps: [(UserAction.Function, String)] = [
+        (.seven, "サクラ"), (.eight, "ｻｸﾗ"),
+        (.nine, "ｓａｋｕｒａ"), (.nine, "ＳＡＫＵＲＡ"), (.nine, "Ｓａｋｕｒａ"), (.nine, "ｓａｋｕｒａ"),
+        (.ten, "sakura"), (.ten, "SAKURA"), (.ten, "Sakura"), (.ten, "sakura"),
+        (.six, "さくら"), (.ten, "sakura")
+    ]
+    for (index, step) in steps.enumerated() {
+        manager.previewCharacterType(step.0, inputState: index == 0 ? initialState : .composing)
+        #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() == step.1)
+        #expect(manager.convertTarget == "さくら")
+        #expect(!manager.isEmpty)
+        #expect(manager.hasCharacterTypeConversion)
+        guard case .hidden = manager.getCurrentCandidateWindow(inputState: .composing) else {
+            Issue.record("Character type preview should hide the candidate list")
+            return
+        }
+    }
+    manager.cancelSentenceConversion()
+    #expect(!manager.hasCharacterTypeConversion)
+    #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() == "さくら")
+    manager.previewCharacterType(.ten, inputState: .composing)
+    manager.beginCandidateSelection(inputStyle: style)
+    #expect(!manager.hasCharacterTypeConversion)
+    #expect(manager.convertTarget == "さくら")
+    manager.cancelSentenceConversion()
+    manager.previewCharacterType(.ten, inputState: .composing)
+    manager.deleteBackwardFromCursorPosition(skipUpdate: true)
+    #expect(!manager.hasCharacterTypeConversion)
+    #expect(manager.convertTarget == "さく")
+    manager.stopComposition()
+    manager.insertAtCursorPosition("sakura", inputStyle: style, skipUpdate: true)
+    manager.previewCharacterType(.ten, inputState: .composing)
+    let period = KeyEventCore(modifierFlags: [], characters: ".", charactersIgnoringModifiers: ".", keyCode: 47)
+    let action = UserAction.getUserAction(eventCore: period, inputLanguage: .japanese)
+    let resolved = manager.resolveContextualPeriod(action, eventCore: period, inputState: .composing, inputStyle: style, precedingCommittedCharacter: nil)
+    guard case .input(let periodPieces) = resolved else {
+        Issue.record("Expected contextual period after roman preview")
+        return
+    }
+    #expect(periodPieces == [.character(".")])
+    #expect(manager.commitMarkedText(inputState: .composing) == "sakura")
+    #expect(manager.isEmpty)
+    #expect(!manager.hasCharacterTypeConversion)
+
+    manager.insertAtCursorPosition("nihon", inputStyle: style, skipUpdate: true)
+    manager.previewCharacterType(.six, inputState: .composing)
+    #expect(manager.getCurrentMarkedText(inputState: .composing).map(\.content).joined() == "にほん")
+    manager.previewCharacterType(.ten, inputState: .composing)
+    let continued = try #require(manager.commitBeforeContinuingInput(
+        inputState: .composing, pieces: [.character("a")], inputStyle: style,
+        commit: { text in
+            #expect(text == "nihon")
+            #expect(manager.isEmpty)
+        }
+    ))
+    #expect(!continued.consumedInput)
+    #expect(manager.isEmpty)
+}
+
+@MainActor
+@Test func characterTypeConversionKeepsOtherSentenceClausesUncommitted() throws {
+    let manager = SegmentsManager(
+        kanaKanjiConverter: .withDefaultDictionary(),
+        applicationDirectoryURL: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true),
+        containerURL: nil,
+        context: .init(useZenzai: false)
+    )
+    let reading = "きょうはがっこうにいきます"
+    manager.insertAtCursorPosition(reading, inputStyle: .direct)
+    manager.beginCandidateSelection(inputStyle: .direct)
+    let original = Array(manager.getCurrentMarkedText(inputState: .selecting))
+    try #require(original.count > 1)
+    let firstRubyCount = try #require(manager.selectedCandidate?.rubyCount)
+    manager.previewCharacterType(.seven, inputState: .selecting)
+    let transformed = Array(manager.getCurrentMarkedText(inputState: .selecting))
+    #expect(transformed[0].content == String(reading.prefix(firstRubyCount)).toKatakana())
+    #expect(transformed.dropFirst().map(\.content) == original.dropFirst().map(\.content))
+    #expect(manager.convertTarget == reading)
+    manager.moveSentenceFocus(by: 1)
+    let moved = Array(manager.getCurrentMarkedText(inputState: .selecting))
+    #expect(moved.map(\.content) == transformed.map(\.content))
+    #expect(moved[1].focus == .focused)
+    manager.previewCharacterType(.six, inputState: .selecting)
+    let final = manager.getCurrentMarkedText(inputState: .selecting).map(\.content).joined()
+    #expect(manager.commitMarkedText(inputState: .selecting) == final)
+    #expect(manager.isEmpty)
+    #expect(!manager.hasCharacterTypeConversion)
 }

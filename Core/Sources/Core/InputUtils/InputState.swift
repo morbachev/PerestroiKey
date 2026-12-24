@@ -29,7 +29,8 @@ public enum InputState: Sendable, Hashable {
         liveConversionEnabled _: Bool,
         enableDebugWindow: Bool,
         enableSuggestion: Bool,
-        temporaryEnglishMode: Bool = false
+        temporaryEnglishMode: Bool = false,
+        characterTypeConversionActive: Bool = false
     ) -> (ClientAction, ClientActionCallback) {
         if event.modifierFlags.contains(.command) {
             return (.fallthrough, .fallthrough)
@@ -172,6 +173,9 @@ public enum InputState: Sendable, Hashable {
                     return (.commitMarkedText, .transition(.none))
                 }
             case .escape:
+                if characterTypeConversionActive {
+                    return (.hideCandidateWindow, .transition(.composing))
+                }
                 return (.stopComposition, .transition(.none))
             case .space:
                 if inputLanguage == .english {
@@ -180,27 +184,19 @@ public enum InputState: Sendable, Hashable {
                     return (.enterCandidateSelectionMode, .transition(.selecting))
                 }
             case let .function(function):
-                switch function {
-                case .six:
-                    return (.submitHiraganaCandidate, .transition(.none))
-                case .seven:
-                    return (.submitKatakanaCandidate, .transition(.none))
-                case .eight:
-                    return (.submitHankakuKatakanaCandidate, .transition(.none))
-                case .nine:
-                    return (.submitFullWidthRomanCandidate, .transition(.none))
-                case .ten:
-                    return (.submitHalfWidthRomanCandidate, .transition(.none))
-                }
+                return (.previewCharacterType(function), .transition(.composing))
             case .forget:
                 return (.consume, .fallthrough)
             case .tab:
-                if event.modifierFlags.contains(.option) {
+                if characterTypeConversionActive || event.modifierFlags.contains(.option) {
                     return (.consume, .fallthrough)
                 } else {
                     return (.acceptPredictionCandidate, .fallthrough)
                 }
             case .英数:
+                if characterTypeConversionActive {
+                    return (.commitMarkedTextAndSelectInputLanguage(.english), .transition(.none))
+                }
                 return (.selectInputLanguage(.english), .fallthrough)
             case .かな:
                 return (.selectInputLanguage(.japanese), .fallthrough)
@@ -247,18 +243,7 @@ public enum InputState: Sendable, Hashable {
             case .escape:
                 return (.hideCandidateWindow, .transition(.composing))
             case let .function(function):
-                switch function {
-                case .six:
-                    return (.submitHiraganaCandidate, .transition(.none))
-                case .seven:
-                    return (.submitKatakanaCandidate, .transition(.none))
-                case .eight:
-                    return (.submitHankakuKatakanaCandidate, .transition(.none))
-                case .nine:
-                    return (.submitFullWidthRomanCandidate, .transition(.none))
-                case .ten:
-                    return (.submitHalfWidthRomanCandidate, .transition(.none))
-                }
+                return (.previewCharacterType(function), .transition(.composing))
             case .英数:
                 return (.selectInputLanguage(.english), .fallthrough)
             case .かな:
@@ -287,9 +272,9 @@ public enum InputState: Sendable, Hashable {
             switch userAction {
             case .input(let string):
                 let s = string.inputString(preferIntention: true)
-                if s == "d" && enableDebugWindow {
+                if s == "d" && enableDebugWindow && !characterTypeConversionActive {
                     return (.enableDebugWindow, .fallthrough)
-                } else if s == "D" && enableDebugWindow {
+                } else if s == "D" && enableDebugWindow && !characterTypeConversionActive {
                     return (.disableDebugWindow, .fallthrough)
                 }
                 // FIXME: ここの動作はmacOSの標準と異なる。具体的には、macOSの標準ではselectingをcomposingに戻して入力を継続する動きになる。
@@ -332,19 +317,11 @@ public enum InputState: Sendable, Hashable {
                     return (.consume, .fallthrough)
                 }
             case let .function(function):
-                switch function {
-                case .six:
-                    return (.submitHiraganaCandidate, .basedOnSubmitCandidate(ifIsEmpty: .none, ifIsNotEmpty: .selecting))
-                case .seven:
-                    return (.submitKatakanaCandidate, .basedOnSubmitCandidate(ifIsEmpty: .none, ifIsNotEmpty: .selecting))
-                case .eight:
-                    return (.submitHankakuKatakanaCandidate, .basedOnSubmitCandidate(ifIsEmpty: .none, ifIsNotEmpty: .selecting))
-                case .nine:
-                    return (.submitFullWidthRomanCandidate, .basedOnSubmitCandidate(ifIsEmpty: .none, ifIsNotEmpty: .selecting))
-                case .ten:
-                    return (.submitHalfWidthRomanCandidate, .basedOnSubmitCandidate(ifIsEmpty: .none, ifIsNotEmpty: .selecting))
-                }
+                return (.previewCharacterType(function), .transition(.selecting))
             case .number(let num):
+                if characterTypeConversionActive {
+                    return (.commitMarkedTextAndAppendPieceToMarkedText([num.inputPiece]), .transition(.composing))
+                }
                 switch num {
                 case .one, .two, .three, .four, .five, .six, .seven, .eight, .nine:
                     return (.selectNumberCandidate(num.intValue), .basedOnSubmitCandidate(ifIsEmpty: .none, ifIsNotEmpty: .previewing))
@@ -356,6 +333,9 @@ public enum InputState: Sendable, Hashable {
             case .forget:
                 return (.forgetMemory, .fallthrough)
             case .英数:
+                if characterTypeConversionActive {
+                    return (.commitMarkedTextAndSelectInputLanguage(.english), .transition(.none))
+                }
                 // このケースでは確定して英数入力を始める
                 // FIXME: ここの動作はmacOSの標準と異なる。具体的には、selectInputLanguage(.english)相当の動作だけが発生する。
                 return (.commitMarkedTextAndSelectInputLanguage(.english), .fallthrough)
@@ -366,6 +346,9 @@ public enum InputState: Sendable, Hashable {
             case .startUnicodeInput:
                 return (.submitSelectedCandidateAndEnterUnicodeInputMode, .transition(.unicodeInput("")))
             case .unknown:
+                if characterTypeConversionActive && (event.keyCode == 0x74 || event.keyCode == 0x79) {
+                    return (.selectNextCandidate, .fallthrough)
+                }
                 switch event.keyCode {
                 case 0x74:
                     return (.selectCandidatePage(-1), .fallthrough)
