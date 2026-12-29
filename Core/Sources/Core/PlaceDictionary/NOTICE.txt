@@ -1,0 +1,4 @@
+PerestroiKey: modified azooKey_dictionary_storage b96b78357d5697eea1809850aad0a8032995aa65
+https://github.com/ensan-hcl/azooKey_dictionary_storage
+Added place names from Japan Post utf_ken_all.csv
+https://www.post.japanpost.jp/service/search/zipcode/download/utf-zip.html
