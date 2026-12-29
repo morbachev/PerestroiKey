@@ -100,3 +100,18 @@ Thanks to authors!!
 
 ## Acknowledgement
 本プロジェクトは情報処理推進機構(IPA)による[2024年度未踏IT人材発掘・育成事業](https://www.ipa.go.jp/jinzai/mitou/it/2024/koubokekka.html)の支援を受けて開発を行いました。
+
+## 全国地名辞書
+
+Core の PlaceDictionary は azooKey_dictionary_storage (b96b7835) を基に、日本郵便 utf_ken_all.csv の都道府県、市区町村、町域を読みと表記の組で補完した静的辞書です。生成済みのため通常のビルドに CSV や Python は不要です。アプリは SwiftPM リソースから読み込みます。元の接続表、個人辞書、学習先は維持します。
+
+更新は Python 3.9 以上で以下を実行し、出力を確認してから PlaceDictionary ディレクトリを丸ごと置き換えます。標準辞書の対象は固定版です。エンジン更新時は形式、文字 ID、品詞、意味 ID、登録数を再確認してください。
+
+```bash
+python3 tools/places.py /path/to/azooKey_dictionary_storage/Dictionary /path/to/utf_ken_all.zip /tmp/NewPlaces
+# 生成先を確認し、差し替えた後
+python3 -B tools/check_places.py /path/to/utf_ken_all.zip
+bash tools/verify-places.sh
+```
+
+注記付き町域は対応する全角括弧の前までを採用します。住所範囲や数字を含むもの、1文字読み、同一表記のカタカナなどは除外します。指定都市の市と区は原データの連結表記を使います。辞書スコアは3文字以下の読みで -14、それ以外は -12 の初期値です。出典は辞書内 NOTICE.txt、件数と入力 ZIP の SHA-256 は stats.json を参照してください。

@@ -76,3 +76,24 @@ private func makeTemporaryCharIDFileURL(characters: String) throws -> URL {
     try characters.write(to: fileURL, atomically: true, encoding: .utf8)
     return fileURL
 }
+
+@MainActor
+@Test(arguments: [("とりしま", "酉島"), ("しかんじま", "四貫島"), ("ばいか", "梅香")])
+func placeNamesInConversionWindow(reading: String, expected: String) throws {
+    let memoryURL = try makeTemporaryDirectoryURL()
+    defer { try? FileManager.default.removeItem(at: memoryURL) }
+    let manager = SegmentsManager(
+        kanaKanjiConverter: PlaceNameConverter.make(),
+        applicationDirectoryURL: memoryURL,
+        containerURL: nil,
+        context: .init(useZenzai: false)
+    )
+    manager.insertAtCursorPosition(reading, inputStyle: .direct)
+    manager.beginCandidateSelection(inputStyle: .direct)
+    switch manager.getCurrentCandidateWindow(inputState: .selecting) {
+    case .selecting(let candidates, _), .composing(let candidates, _):
+        #expect(candidates.contains { $0.text == expected })
+    case .hidden:
+        Issue.record("candidate window is hidden")
+    }
+}
